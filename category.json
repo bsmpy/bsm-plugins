@@ -15,6 +15,12 @@
         }
       ],
       "versions": {
+        "1.1.0": {
+          "api_version": 9,
+          "commit_sha": "ddb6318",
+          "released_on": "22-12-2026",
+          "md5sum": "09e03473a00e61029a551d1aebff6049"
+        },
         "1.0.1": {
           "api_version": 9,
           "commit_sha": "21fa93f",
@@ -41,6 +47,12 @@
         }
       ],
       "versions": {
+        "1.1.0": {
+          "api_version": 9,
+          "commit_sha": "ddb6318",
+          "released_on": "22-12-2026",
+          "md5sum": "c67bfe794189ff799a13c69fa2e9070a"
+        },
         "1.0.0": {
           "api_version": 9,
           "commit_sha": "2e1cf38",
@@ -61,6 +73,12 @@
         }
       ],
       "versions": {
+        "1.1.0": {
+          "api_version": 9,
+          "commit_sha": "ddb6318",
+          "released_on": "22-12-2026",
+          "md5sum": "37d9579529ed20ac296f2965d071865d"
+        },
         "1.0.0": {
           "api_version": 9,
           "commit_sha": "2e1cf38",
@@ -81,6 +99,12 @@
         }
       ],
       "versions": {
+        "1.1.0": {
+          "api_version": 9,
+          "commit_sha": "ddb6318",
+          "released_on": "22-12-2026",
+          "md5sum": "144098f96248f10ba12ae33b5aba27be"
+        },
         "1.0.1": {
           "api_version": 9,
           "commit_sha": "96fdd59",
@@ -107,6 +131,12 @@
         }
       ],
       "versions": {
+        "1.1.0": {
+          "api_version": 9,
+          "commit_sha": "ddb6318",
+          "released_on": "22-12-2026",
+          "md5sum": "cb3047f906fb1ed89b197302c0a11e1b"
+        },
         "1.0.0": {
           "api_version": 9,
           "commit_sha": "2e1cf38",
@@ -127,6 +157,12 @@
         }
       ],
       "versions": {
+        "1.1.0": {
+          "api_version": 9,
+          "commit_sha": "ddb6318",
+          "released_on": "22-12-2026",
+          "md5sum": "f8a9bed9dfb26837f8ee97d290cff536"
+        },
         "1.0.0": {
           "api_version": 9,
           "commit_sha": "2e1cf38",
