@@ -2,6 +2,8 @@
 
 Plugins for the BSM servers (https://bs.bsm.best), for BombSquad with API 9.
 
+**Discord:** https://discord.gg/Jhx2cQusMb
+
 **Install:** Plugin Manager > settings > Custom Plugin Sources > add `bsmpy/bsm-plugins`, then refresh. The plugins are in the "BSM" category.
 
 - **bsm_resources**: BSM look for the BSM servers: stadium, ball, grass, scoreboard, basketball and volleyball halls. Pick with ticks, restore any time.
