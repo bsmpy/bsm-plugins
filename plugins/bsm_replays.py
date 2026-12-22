@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_replays 1.0.0 
+# bsm-plugin: bsm_replays 1.0.1 
 """BSM Replays: a toolbar while watching a replay (seek, speed, pause), a free camera (replays only), a small
 movie maker, Save moment in the pause menu, and share / import replays.
 
@@ -2560,6 +2560,33 @@ def moment_seek(recording_started: float | None, now: float, before: float = 120
     return max(0.0, now - recording_started - before)
 
 
+def seek_is_broken(version: str) -> bool:
+    """BombSquad 1.8 closes any replay on a seek ("Error reading replay file"); 1.7 seeks fine."""
+    try:
+        return tuple(int(v) for v in str(version).split('.')[:2]) >= (1, 8)
+    except ValueError:
+        return False
+
+
+class ReplayClock:
+    """Where a replay is, in seconds, counted from the speed and the pauses (the game does not tell it)."""
+
+    def __init__(self) -> None:
+        self.pos = 0.0
+        self._t: float | None = None
+        self._rate = 1.0
+
+    def restart(self, now: float) -> None:
+        self.pos, self._t, self._rate = 0.0, now, 1.0
+
+    def step(self, now: float, rate: float) -> float:
+        """Count the time since the last step with the rate it had, then remember the new rate."""
+        if self._t is not None:
+            self.pos += max(0.0, now - self._t) * self._rate
+        self._t, self._rate = now, max(0.0, rate)
+        return self.pos
+
+
 def seek_steps(seconds: float, step: float = 600.0) -> list:
     out = []
     left = float(seconds)
@@ -2684,7 +2711,7 @@ def far_apart(a, b, eps: float = 0.01) -> bool:
 # plugins/replays/engine.py: BSM Replays engine: toolbar while a replay plays, free camera (replays only), movie maker, Save moment,
 # ==================================================================================================
 REPLAYS_ID = 'bsm_replays'
-REPLAYS_VERSION = '1.0.0'
+REPLAYS_VERSION = '1.0.1'
 PREF_DEFAULTS = {'toolbar': True, 'free_cam': True, 'pause_save': True, 'watch_button': True}
 
 
@@ -2723,6 +2750,13 @@ class ReplaysEngine:
         self.recording_t0: float | None = None
         self._opened: tuple | None = None        # (replay name, time) the Watch window opened
         self._seeked = False
+        # BombSquad 1.8 cannot seek: go() plays fast to the place instead (see there)
+        self._slow_seek = seek_is_broken(getattr(getattr(bui.app, 'env', None), 'engine_version', ''))
+        self._clock = ReplayClock()
+        self._path: str | None = None            # the replay file that plays now
+        self._go_target: float | None = None
+        self._go_back: tuple = (0, False)        # the speed and the pause to return to
+        self._go_timer: Any = None
 
     # ------------------------------------------------------------------ prefs
     def prefs(self) -> dict:
@@ -2761,6 +2795,7 @@ class ReplaysEngine:
             in_replay = False
         self._track_recording()
         if in_replay:
+            self._count()
             self._moment_seek_once()
         elif self._cam:
             self.camera(False)
@@ -2891,21 +2926,84 @@ class ReplaysEngine:
 
     def seek(self, seconds: float) -> None:
         if bs.is_in_replay():
-            bs.seek_replay(float(seconds))
+            bs.seek_replay(float(seconds))       # 1.8: _patch_replay_session made it go()
+
+    # 1.8 closes the replay on any real seek, so the place is reached by playing at the top speed (x8, the speed a
+    # real seek has too): forward from here, back from the beginning of the file.
+    GO_EXP = 3
+
+    def _count(self) -> float:
+        rate = 0.0 if bs.is_replay_paused() else pow(2.0, bs.get_replay_speed_exponent())
+        return self._clock.step(time.time(), rate)
+
+    def go(self, seconds: float) -> None:
+        if not bs.is_in_replay() or self._path is None:
+            return
+        pos = self._count()
+        if self._go_target is None:
+            self._go_back = (bs.get_replay_speed_exponent(), bool(bs.is_replay_paused()))
+        self._go_target = max(0.0, (pos if self._go_target is None else self._go_target) + float(seconds))
+        self._go_timer = bui.AppTimer(0.3, self._go_start)     # a held button adds up first
+
+    def _go_start(self) -> None:
+        self._go_timer = None
+        target = self._go_target
+        if target is None or not bs.is_in_replay():
+            self._go_target = None
+            return
+        pos = self._count()
+        if target < pos - 0.2:
+            path = self._path
+            bs.new_replay_session(path)
+            self._seeked = True                  # not the saved moment again
+            pos = 0.0
+        wait = (target - pos) / pow(2.0, self.GO_EXP)
+        if wait > 3.0:
+            say(tr('Going to %d:%02d, about %d s.') % (int(target) // 60, int(target) % 60, round(wait)))
+        self._go_timer = bui.AppTimer(0.05, self._go_step, repeat=True)
+
+    def _go_step(self) -> None:
+        if self._go_target is None or not bs.is_in_replay():
+            self._go_target = None
+            self._go_timer = None
+            return
+        if bs.is_replay_paused():
+            bs.resume_replay()
+        if bs.get_replay_speed_exponent() != self.GO_EXP:
+            bs.set_replay_speed_exponent(self.GO_EXP)
+        if self._count() >= self._go_target - 0.2:
+            self._go_stop()
+
+    def _go_stop(self) -> None:
+        exp, paused = self._go_back
+        self._go_target = None
+        self._go_timer = None
+        bs.set_replay_speed_exponent(exp)
+        if paused:
+            bs.pause_replay()
+        self._count()
 
     def speed(self, step: int, reset: bool = False) -> None:
         if not bs.is_in_replay():
             return
+        if self._go_target is not None:
+            self._go_stop()                      # the player took over: stay here
+        self._count()
         exp = 0 if reset else max(-3, min(3, bs.get_replay_speed_exponent() + step))
         bs.set_replay_speed_exponent(exp)
+        self._count()
 
     def pause_toggle(self) -> None:
         if not bs.is_in_replay():
             return
+        if self._go_target is not None:
+            self._go_stop()
+        self._count()
         if bs.is_replay_paused():
             bs.resume_replay()
         else:
             bs.pause_replay()
+        self._count()
 
     # ------------------------------------------------------------------ free camera (replays only)
     def camera(self, on: bool) -> None:
@@ -3080,9 +3178,13 @@ class ReplaysEngine:
             name = os.path.basename(str(file_name))
             engine._opened = (name[:-4] if name.endswith('.brp') else name, time.time())
             engine._seeked = False
+            engine._path = str(file_name)
+            engine._clock.restart(time.time())
             return orig(file_name)
         new_replay_session._bsm_replays = True          # type: ignore[attr-defined]
         bs.new_replay_session = new_replay_session
+        if self._slow_seek:
+            bs.seek_replay = self.go             # the game's own seek buttons in the menu work then too
 
     def _moment_seek_once(self) -> None:
         if self._seeked or self._opened is None or time.time() - self._opened[1] > 20:
@@ -3092,7 +3194,8 @@ class ReplaysEngine:
         if seek > 1.0:
             for step in seek_steps(seek):
                 bs.seek_replay(step)
-            say(tr('Jumped to the saved moment (%d:%02d).') % (int(seek) // 60, int(seek) % 60))
+            if not self._slow_seek:              # there go() tells it
+                say(tr('Jumped to the saved moment (%d:%02d).') % (int(seek) // 60, int(seek) % 60))
 
     # ------------------------------------------------------------------ watch / export / share / import
     def watch(self, name: str) -> None:
@@ -3371,6 +3474,9 @@ STRINGS.update({
     'Saved "%s" (Watch > My Replays).': ('Сохранено «%s» (Смотреть > Мои повторы).',
                                          '"%s" kaydedildi (İzle > Tekrarlarım).', 'تم حفظ «%s» (مشاهدة > إعاداتي).',
                                          'Guardado «%s» (Ver > Mis repeticiones).'),
+    'Going to %d:%02d, about %d s.': ('Перехожу к %d:%02d, примерно %d с.',
+                                      '%d:%02d konumuna gidiliyor, yaklaşık %d sn.',
+                                      'الانتقال إلى %d:%02d، حوالي %d ث.', 'Yendo a %d:%02d, unos %d s.'),
     'Jumped to the saved moment (%d:%02d).': ('Переход к сохранённому моменту (%d:%02d).',
                                               'Kaydedilen ana gidildi (%d:%02d).',
                                               'تم الانتقال إلى اللحظة المحفوظة (%d:%02d).',
