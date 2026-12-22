@@ -75,6 +75,12 @@
         }
       ],
       "versions": {
+        "1.0.1": {
+          "api_version": 9,
+          "commit_sha": "96fdd59",
+          "released_on": "22-12-2026",
+          "md5sum": "8ce89d8b3ce8c9d97ae32ae0e0c96e7e"
+        },
         "1.0.0": {
           "api_version": 9,
           "commit_sha": "2e1cf38",
