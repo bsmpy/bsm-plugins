@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_resources 1.0.0 
+# bsm-plugin: bsm_resources 1.0.1 
 """BSM Resources: BSM resource packs (stadium, goals, ball, grass) as one list of ticks.
 
 Settings > Advanced > Plugins > BSM Resources > Settings. Every pack is signed by BSM (Ed25519) and each file
@@ -3464,7 +3464,7 @@ class PackageAssets:
 # plugins/resources/engine.py: BSM Resources: the pack list of this device, applying and restoring (game side).
 # ==================================================================================================
 RESOURCES_ID = 'bsm_resources'
-RESOURCES_VERSION = '1.0.0'
+RESOURCES_VERSION = '1.0.1'
 
 CATALOG_MAX_AGE = 24 * 3600.0       # background refresh of the pack list at most once a day
 
@@ -3524,7 +3524,9 @@ class ResourceEngine:
 
     # ------------------------------------------------------------------ only on BSM servers
     def only_bsm(self) -> bool:
-        return self.state().get('only_bsm', True) is not False
+        """The player's choice. Without one: yes on BombSquad 1.8+, where switching costs nothing; no on older versions,
+        where the game has to load all its media again each time the packs come or go."""
+        return self.state().get('only_bsm', self.packages is not None) is not False
 
     def set_only_bsm(self, value: bool) -> None:
         self.state()['only_bsm'] = bool(value)
@@ -3575,7 +3577,7 @@ class ResourceEngine:
         if want == self.aside():
             self._move(want)
 
-    def _move(self, show: bool) -> None:
+    def _move(self, show: bool, reload: bool = True) -> None:
         st = self.state()
         if self.packages is not None:
             if self.packages.show(show):
@@ -3596,13 +3598,13 @@ class ResourceEngine:
             st['aside'] = not show
             self.save_state()
             self.revision += 1
-            if isinstance(res, int) and res:
+            if isinstance(res, int) and res and reload:
                 reload_media = getattr(_babase, 'reload_media', None)
                 if reload_media is not None:
                     reload_media()
         run_bg(work, finished)
 
-    def _hook_connect(self) -> None:
+    def hook_connect(self) -> None:
         """BombSquad 1.8: the names a server sends are looked up as they arrive, so the packs switch before the
         connection starts. (Older versions reload everything afterwards, see _follow.)"""
         import bascenev1 as bs
@@ -3611,6 +3613,8 @@ class ResourceEngine:
         orig = bs.connect_to_party
 
         def connect(address: str, *args: Any, **kwargs: Any) -> None:
+            if not self._started:
+                self.start()            # joined within the first seconds after launch
             show = packs_wanted(self.only_bsm(), str(address), bsm_hosts(), None, 0.0, False)
             if show == self.aside() and self.device_ok:
                 self._move(show)
@@ -3677,10 +3681,12 @@ class ResourceEngine:
             self.packages.shown = not self.only_bsm()
             self.state()['aside'] = self.only_bsm()
             self.packages.sync()
+        elif self.aside() and not self.only_bsm():
+            self._move(True, reload=False)      # back in for good; in the menu nothing of them is on the screen yet
         elif self.aside() and self._installed_files():
             self._move(False)           # finishes what a crash may have left half done; changes nothing otherwise
         self._load_hosts()
-        self._hook_connect()
+        self.hook_connect()        # (already there since launch; does nothing the second time)
         self._follow_timer = babase.AppTimer(0.5, self._follow, repeat=True)
         babase.apptimer(50.0, lambda: self.refresh_catalog(quiet=True))
 
@@ -3947,6 +3953,11 @@ class ResourceEngine:
 
 
 STRINGS.update({
+    'With this on, the game loads again each time you join or leave a BSM server.': (
+        'Если включено, игра заново загружается при каждом входе на сервер BSM и выходе с него.',
+        'Bu açıkken, bir BSM sunucusuna her girip çıktığınızda oyun yeniden yüklenir.',
+        'عند تفعيل هذا، تُعاد تحميل اللعبة في كل مرة تدخل فيها سيرفر BSM أو تخرج منه.',
+        'Con esto activado, el juego vuelve a cargar cada vez que entras o sales de un servidor BSM.'),
     'BSM Resources: "%s" has an update. Open BSM Resources in Plugins to get it.': (
         'BSM Resources: для «%s» есть обновление. Откройте BSM Resources в «Плагины», чтобы получить его.',
         'BSM Resources: "%s" için güncelleme var. Almak için Eklentiler\'de BSM Resources\'ı açın.',
@@ -4137,6 +4148,9 @@ class ResourcesWindow(BsmWindow):
                                         enabled=has_work))
             rows.append(self.row_check('onlybsm', tr('Show the packs only on BSM servers'), eng.only_bsm(),
                                        lambda v: eng.set_only_bsm(bool(v))))
+            if eng.packages is None:
+                rows.append(self.row_info(tr('With this on, the game loads again each time you join or leave a BSM server.'),
+                                          color=COLOR_ROW_DIM, scale=0.62))
             rows.append(self.row_button('restore', tr('Restore game files'), self._restore_pressed, width=320.0,
                                         color=COLOR_BTN_SECOND, enabled=not eng.busy))
             rows.append(self.row_info(tr('Every pack is signed by BSM and checked before anything is written. '
@@ -4347,6 +4361,7 @@ class BsmResources(babase.Plugin):
         # A moment after start, so reading the game files does not slow the launch.
         babase.apptimer(3.0, engine.start)
         if not ctx.passive:
+            engine.hook_connect()
             offer_link(ctx)
             babase.apptimer(47.0, lambda: check_for_update(ctx))
             self._update_timer = babase.AppTimer(6 * 3600.0, lambda: check_for_update(ctx), repeat=True)
