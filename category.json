@@ -1,0 +1,127 @@
+{
+  "name": "BSM",
+  "description": "Plugins for the BSM servers",
+  "plugins_base_url": "https://github.com/bsmpy/bsm-plugins/{content_type}/{tag}/plugins",
+  "plugins": {
+    "bsm_resources": {
+      "description": "BSM look for the BSM servers: stadium, ball, grass, scoreboard, basketball and volleyball halls. Pick with ticks, restore any time.",
+      "external_url": "https://bs.bsm.best",
+      "authors": [
+        {
+          "name": "BSM",
+          "email": "",
+          "discord": "",
+          "github": "bsmpy"
+        }
+      ],
+      "versions": {
+        "1.0.0": {
+          "api_version": 9,
+          "commit_sha": "2e1cf38",
+          "released_on": "22-12-2026",
+          "md5sum": "93923d7c0c59a3133d7a8f485ca22d3a"
+        }
+      }
+    },
+    "bsm_servers": {
+      "description": "BSM rooms, recent servers and your own server groups in Gather > Public.",
+      "external_url": "https://bs.bsm.best",
+      "authors": [
+        {
+          "name": "BSM",
+          "email": "",
+          "discord": "",
+          "github": "bsmpy"
+        }
+      ],
+      "versions": {
+        "1.0.0": {
+          "api_version": 9,
+          "commit_sha": "2e1cf38",
+          "released_on": "22-12-2026",
+          "md5sum": "5eec9fc63f8103a7681d66f55ac89063"
+        }
+      }
+    },
+    "bsm_chat": {
+      "description": "The game's chat with time, reply, copy, quick phrases, private messages and bs.bsm.best messages.",
+      "external_url": "https://bs.bsm.best",
+      "authors": [
+        {
+          "name": "BSM",
+          "email": "",
+          "discord": "",
+          "github": "bsmpy"
+        }
+      ],
+      "versions": {
+        "1.0.0": {
+          "api_version": 9,
+          "commit_sha": "2e1cf38",
+          "released_on": "22-12-2026",
+          "md5sum": "4a7e99cb11623514035cb4c0f0e58f93"
+        }
+      }
+    },
+    "bsm_replays": {
+      "description": "Replay toolbar: seek, speed, pause, free camera, movie maker and Save moment.",
+      "external_url": "https://bs.bsm.best",
+      "authors": [
+        {
+          "name": "BSM",
+          "email": "",
+          "discord": "",
+          "github": "bsmpy"
+        }
+      ],
+      "versions": {
+        "1.0.0": {
+          "api_version": 9,
+          "commit_sha": "2e1cf38",
+          "released_on": "22-12-2026",
+          "md5sum": "f7013f52c92e2ca351e6f21c3b761038"
+        }
+      }
+    },
+    "bsm_switcher": {
+      "description": "Keep several accounts on this device and switch with one tap. Saved logins stay on the device.",
+      "external_url": "https://bs.bsm.best",
+      "authors": [
+        {
+          "name": "BSM",
+          "email": "",
+          "discord": "",
+          "github": "bsmpy"
+        }
+      ],
+      "versions": {
+        "1.0.0": {
+          "api_version": 9,
+          "commit_sha": "2e1cf38",
+          "released_on": "22-12-2026",
+          "md5sum": "20b76f815b4c3ddddecb79948cc5f22b"
+        }
+      }
+    },
+    "bsm_shop": {
+      "description": "BSM shop: look at the items, Try them for 5 minutes, daily reward. Buy for BSM currency in the game with a linked account.",
+      "external_url": "https://bs.bsm.best",
+      "authors": [
+        {
+          "name": "BSM",
+          "email": "",
+          "discord": "",
+          "github": "bsmpy"
+        }
+      ],
+      "versions": {
+        "1.0.0": {
+          "api_version": 9,
+          "commit_sha": "2e1cf38",
+          "released_on": "22-12-2026",
+          "md5sum": "9f2eaabaf2a32b89585139caa2e5a7b0"
+        }
+      }
+    }
+  }
+}
