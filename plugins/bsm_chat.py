@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_chat 1.0.0 
+# bsm-plugin: bsm_chat 1.1.0 
 """BSM Chat: the game's own chat window with the time of each line, reply, copy, translate on tap, quick phrases,
 Up / Down for your last lines, private messages and bs.bsm.best messages and notifications.
 
@@ -962,6 +962,36 @@ def install_release(data: bytes, release: dict, path: str) -> str:
             pass
         return 'cannot write the plugin file'
     return 'ok'
+
+
+# ==================================================================================================
+# common/family.py: The other BSM plugins: which ones are missing, and when to say so. Pure Python: no game imports.
+# ==================================================================================================
+# One line about each plugin (translated where it is shown).
+FAMILY_ABOUT = {
+    'bsm_servers': 'BSM rooms, recent servers and your own server groups',
+    'bsm_chat': 'A better chat: private messages, reply, copy, translate',
+    'bsm_resources': 'Stadium, ball, grass and City in the BSM look',
+    'bsm_replays': 'Replays: seek, speed, pause, free camera',
+    'bsm_switcher': 'Several accounts, switch with one tap',
+    'bsm_shop': 'BSM items and the daily reward',
+}
+
+
+def family_present(folder: str, running) -> set:
+    """The BSM plugins on this device. running: ids that run now (they may live in another folder)."""
+    return {p for p in BSM_FAMILY if p in set(running) or os.path.isfile(os.path.join(folder, p + '.py'))}
+
+
+def family_listed(present: set, fresh) -> list:
+    """What the list shows: the missing ones, and those installed a moment ago (they still need the restart)."""
+    return [p for p in FAMILY_ABOUT if p not in present or p in set(fresh)]
+
+
+def family_hintable(present: set, seen) -> list:
+    """What a hint may speak about: missing and never had on this device."""
+    known = set(seen if isinstance(seen, (list, tuple)) else ())
+    return [p for p in FAMILY_ABOUT if p not in present and p not in known]
 
 
 # ==================================================================================================
@@ -2035,7 +2065,7 @@ class BsmWindow(bui.MainWindow):
 
     def rows_about(self, ctx: BsmContext) -> list:
         """The same footer in every BSM plugin window: BSM account link + version / update."""
-        rows: list = [self.row_space(14.0)]
+        rows: list = self.rows_family(ctx) + [self.row_space(14.0)]
         linked = bool(ctx.link_token())
         signed_in = bool(account_key())
 
@@ -2072,7 +2102,31 @@ class BsmWindow(bui.MainWindow):
         rows.append((48.0, build_version))
         return rows
 
+    def rows_family(self, ctx: BsmContext) -> list:
+        """"More BSM plugins": the ones that are not on this device, each with an Install button. [] when none."""
+        fresh = registry().setdefault('family_new', {})
+        listed = [] if ctx.passive else family_listed(_family_here(ctx), fresh)
+        if not listed:
+            return []
+        rows: list = [self.row_space(14.0), self.row_heading(tr('More BSM plugins'))]
+        for pid in listed:
+            stage, sub = fresh.get(pid), tr(FAMILY_ABOUT[pid])
+            if stage == 'done':
+                button = (tr('Restart'), lambda w, p=pid: offer_restart(tr('%s is installed.') % BSM_FAMILY[p], origin=w), 'go')
+                sub = tr('Works after the game is restarted') if babase.app.config.get('Auto Enable New Plugins', True) \
+                    else tr('Restart the game, then turn it on in Settings > Plugins')
+            elif stage == 'busy':
+                button = (tr('Downloading...'), None, 'off')
+            else:
+                button = (tr('Install'), lambda p=pid: self._install_pressed(ctx, p), 'go')
+            rows.append(self.row_line('more_' + pid, BSM_FAMILY[pid], sub, [button]))
+        return rows
+
     # ---- footer actions
+    def _install_pressed(self, ctx: BsmContext, plugin_id: str) -> None:
+        bui.getsound('click01').play()
+        install_family(ctx, plugin_id, self._refresh_if_alive)
+
     def _link_pressed(self, ctx: BsmContext, btn: bui.Widget, linked: bool, signed_in: bool) -> None:
         if not signed_in:
             say(tr('Sign in to a game account first.'), 'error')
@@ -2228,6 +2282,67 @@ def check_for_update(ctx: BsmContext, manual: bool = False, refresh: Callable[[]
     ctx.site_json('%s?id=%s' % (VERSION_API_PATH, ctx.plugin_id), got)
 
 
+def _family_here(ctx: BsmContext) -> set:
+    return family_present(os.path.dirname(ctx.plugin_file), registry().get('plugins', {}))
+
+
+def offer_family(ctx: BsmContext) -> None:
+    """One short line about the other BSM plugins: once on this device for all of them together, in the main menu only,
+    and never about a plugin the player had and removed."""
+    reg = registry()
+    here = _family_here(ctx)
+    seen = ctx.state.get('family_seen')
+    known = set(seen if isinstance(seen, list) else ())
+    if here - known:
+        ctx.state.set('family_seen', sorted(here | known))
+    if ctx.passive or reg.get('family_hint') or ctx.state.get('family_hinted'):
+        return
+
+    def look() -> None:
+        if reg.get('family_hint') is True:
+            return
+        if ctx.state.get('family_hinted') or not family_hintable(_family_here(ctx), ctx.state.get('family_seen')):
+            reg['family_hint'] = True
+        elif babase.apptime() > 75.0 and in_main_menu() and not link_busy():
+            reg['family_hint'] = True
+            ctx.state.set('family_hinted', int(time.time()))
+            say(tr('There are more BSM plugins: Settings > Plugins > %s > Settings.') % ctx.name)
+    reg['family_hint'] = bui.AppTimer(5.0, look, repeat=True)
+
+
+def install_family(ctx: BsmContext, plugin_id: str, refresh: Callable[[], Any]) -> None:
+    """Install another BSM plugin after the player's tap: the same signed release and the same checks as an update."""
+    fresh = registry().setdefault('family_new', {})
+    if fresh.get(plugin_id):
+        return
+    fresh[plugin_id] = 'busy'
+    refresh()
+    path = os.path.join(os.path.dirname(ctx.plugin_file), plugin_id + '.py')
+
+    def work() -> str:
+        answer = http_json(site(), '%s?id=%s' % (VERSION_API_PATH, plugin_id), context=ctx.ssl_context(),
+                           user_agent=ctx.user_agent())
+        release = check_release(answer, plugin_id, '0', BSM_PUBKEY_HEX)
+        if release is None:
+            return 'no release'
+        return install_release(ctx.site_get(release['url'], MAX_PLUGIN_BYTES), release, path)
+
+    def done(res: Any) -> None:
+        if res == 'ok':
+            fresh[plugin_id] = 'done'
+            known = ctx.state.get('family_seen')
+            ctx.state.set('family_seen', sorted(set(known if isinstance(known, list) else ()) | {plugin_id}))
+            bui.getsound('ding').play()
+            refresh()
+            offer_restart(tr('%s is installed.') % BSM_FAMILY[plugin_id])
+        else:
+            fresh.pop(plugin_id, None)
+            say(tr('%s could not be installed. Nothing was changed.') % BSM_FAMILY[plugin_id], 'error')
+            refresh()
+
+    run_bg(work, done)
+
+
 def offer_update(ctx: BsmContext, origin: bui.Widget | None = None,
                  refresh: Callable[[], Any] | None = None) -> None:
     release = ctx.update
@@ -2260,6 +2375,43 @@ def _install_update(ctx: BsmContext, release: dict, refresh: Callable[[], Any] |
 
 
 STRINGS.update({
+    'More BSM plugins': ('Другие плагины BSM', 'Diğer BSM eklentileri', 'إضافات BSM أخرى', 'Más plugins de BSM'),
+    'Install': ('Установить', 'Kur', 'تثبيت', 'Instalar'),
+    '%s is installed.': ('%s установлен.', '%s kuruldu.', 'تم تثبيت %s.', '%s está instalado.'),
+    '%s could not be installed. Nothing was changed.': (
+        'Не удалось установить %s. Ничего не изменено.', '%s kurulamadı. Hiçbir şey değişmedi.',
+        'تعذّر تثبيت %s. لم يتغير شيء.', 'No se pudo instalar %s. No se cambió nada.'),
+    'Works after the game is restarted': (
+        'Заработает после перезапуска игры', 'Oyun yeniden başlatılınca çalışır', 'تعمل بعد إعادة تشغيل اللعبة',
+        'Funciona después de reiniciar el juego'),
+    'Restart the game, then turn it on in Settings > Plugins': (
+        'Перезапустите игру и включите его в Настройки > Плагины',
+        'Oyunu yeniden başlatın, sonra Ayarlar > Eklentiler bölümünden açın',
+        'أعد تشغيل اللعبة ثم فعّلها من الإعدادات > الإضافات', 'Reinicia el juego y actívalo en Ajustes > Plugins'),
+    'There are more BSM plugins: Settings > Plugins > %s > Settings.': (
+        'Есть и другие плагины BSM: Настройки > Плагины > %s > Настройки.',
+        'Başka BSM eklentileri de var: Ayarlar > Eklentiler > %s > Ayarlar.',
+        'توجد إضافات BSM أخرى: الإعدادات > الإضافات > %s > الإعدادات.',
+        'Hay más plugins de BSM: Ajustes > Plugins > %s > Ajustes.'),
+    'BSM rooms, recent servers and your own server groups': (
+        'Комнаты BSM, недавние серверы и свои группы серверов', 'BSM odaları, son sunucular ve kendi sunucu gruplarınız',
+        'غرف BSM والسيرفرات الأخيرة ومجموعاتك الخاصة', 'Salas BSM, servidores recientes y tus propios grupos'),
+    'A better chat: private messages, reply, copy, translate': (
+        'Удобный чат: личные сообщения, ответ, копирование, перевод',
+        'Daha iyi sohbet: özel mesaj, yanıt, kopyalama, çeviri', 'دردشة أفضل: رسائل خاصة ورد ونسخ وترجمة',
+        'Un chat mejor: mensajes privados, responder, copiar, traducir'),
+    'Stadium, ball, grass and City in the BSM look': (
+        'Стадион, мяч, газон и Сити в стиле BSM', 'BSM tarzında stadyum, top, çim ve City',
+        'الملعب والكرة والعشب وCity بمظهر BSM', 'Estadio, balón, césped y City con el estilo BSM'),
+    'Replays: seek, speed, pause, free camera': (
+        'Повторы: перемотка, скорость, пауза, свободная камера', 'Tekrarlar: sarma, hız, duraklatma, serbest kamera',
+        'الإعادات: تقديم وسرعة وإيقاف وكاميرا حرة', 'Repeticiones: avanzar, velocidad, pausa, cámara libre'),
+    'Several accounts, switch with one tap': (
+        'Несколько аккаунтов, смена одним нажатием', 'Birden çok hesap, tek dokunuşla geçiş',
+        'عدة حسابات والتبديل بضغطة واحدة', 'Varias cuentas, cambia con un toque'),
+    'BSM items and the daily reward': (
+        'Предметы BSM и ежедневная награда', 'BSM eşyaları ve günlük ödül', 'عناصر BSM والمكافأة اليومية',
+        'Objetos BSM y la recompensa diaria'),
     'BSM Mod is on and already has %s, so %s stays off. To use it, turn BSM Mod off in Settings > Plugins and restart the game.': (
         'BSM Mod включён и уже умеет %s, поэтому %s не работает. Чтобы пользоваться им, выключите BSM Mod в '
         'Настройки > Плагины и перезапустите игру.',
@@ -2377,6 +2529,8 @@ STRINGS.update({
 # plugins/chat/lines.py: BSM Chat: reading chat lines. Pure Python: no game imports.
 # ==================================================================================================
 MAX_SENDER = 48
+CUT = '...'            # how the game ends a name it cut
+TIME_GAP = 300.0       # seconds between two times in the room chat
 
 
 def strip_icons(text: str) -> str:
@@ -2404,12 +2558,45 @@ def relay_parse(sender: str) -> tuple:
 
 
 def pm_parse(msg: str, pm_icon: str) -> tuple | None:
-    """A private message line of the BSM servers: '<icon>[Name]: text' -> ('Name', 'text'), else None."""
+    """A private message line of the BSM servers: '<icon>[Name]: text' -> ('Name', 'text'), else None.
+    The game cuts long names, and the closing bracket with them: '<icon>[LongName...: text'."""
     sender, body = split_line(msg)
-    if sender is None or not pm_icon or not sender.startswith(pm_icon) or '[' not in sender \
-            or not sender.endswith(']'):
+    if sender is None or not pm_icon or not sender.startswith(pm_icon + '[') or not sender.endswith((']', CUT)):
         return None
-    return sender[sender.index('[') + 1:-1], body.strip()
+    name = sender[len(pm_icon) + 1:]
+    return strip_icons(name[:-1] if name.endswith(']') else name), body.strip()
+
+
+def same_name(shown: str, full: str) -> bool:
+    """Is `shown` this name, maybe cut by the game ('LongName...')?"""
+    shown, full = strip_icons(shown).lower(), strip_icons(full).lower()
+    if not shown or not full:
+        return False
+    return shown == full or (shown.endswith(CUT) and len(shown) > len(CUT) + 2 and full.startswith(shown[:-len(CUT)]))
+
+
+def find_person(name: str, people: list) -> dict | None:
+    """The one player a name belongs to. people: [{'cid', 'shown', 'names'}]. None: nobody, or more than one."""
+    want = strip_icons(name).lower()
+    hits = [p for p in people if any(strip_icons(n).lower() == want for n in p['names'])] or \
+        [p for p in people if any(same_name(name, n) for n in p['names'])]
+    return hits[0] if len(hits) == 1 else None
+
+
+def time_marks(times: list, last: float | None = None) -> list:
+    """Which lines get the time above them: the first one, and the first after TIME_GAP seconds."""
+    out = []
+    for t in times:
+        mark = bool(t) and (last is None or t - last >= TIME_GAP)
+        if mark:
+            last = t
+        out.append(mark)
+    return out
+
+
+def group_ends(rows: list) -> list:
+    """rows: [(minute shown, mine)] -> True for the last message of every group (same side, same minute)."""
+    return [i + 1 == len(rows) or rows[i + 1] != row for i, row in enumerate(rows)]
 
 
 def line_sender(msg: str, pm_icon: str = '') -> str | None:
@@ -3114,6 +3301,7 @@ CARD_WRITE = (0.3, 0.52, 0.68)
 CARD_DOT = (0.35, 1.0, 0.35)
 CARD_BADGE = (0.95, 0.25, 0.2)
 CARD_HEAD = (0.8, 0.95, 0.6)
+CARD_TIME = (0.56, 0.61, 0.56)
 CARD_SOFT = (0.74, 0.8, 0.7)
 BUBBLE_TEXT = 0.6
 
@@ -3225,7 +3413,7 @@ def row_bubble(text: str, when: str, out: bool, width: float, call: Any, made: A
         tw = bui.textwidget(parent=c, position=(x + 13, y + 2 + h * 0.5), size=(0, 0), text='\n'.join(lines),
                             scale=BUBBLE_TEXT, color=(1, 1, 1), h_align='left', v_align='center', maxwidth=bw - 20,
                             flatness=1.0, shadow=0.3, draw_controller=btn)
-        _card_text(c, (x - 6 if out else x + bw + 6, y + 11), when, 0.42, CARD_SOFT, 60, 'right' if out else 'left')
+        _card_text(c, (x - 6 if out else x + bw + 6, y + 11), when, 0.36, CARD_TIME, 60, 'right' if out else 'left')
         made(tw)
     return h + 5, build
 
@@ -3239,6 +3427,7 @@ UNREAD_COLOR = (1.0, 0.85, 0.3)
 PICK_COLOR = (0.2, 1.0, 0.2)         # the line picked with the arrows
 QUOTE_COLOR = (0.55, 0.75, 0.95)
 LINE_SCALE = 0.58
+TIME_COLOR = (0.56, 0.61, 0.56)       # the time stays in the background
 SIDE_W = 66.0
 LEFT = 26.0
 TABS = (('room', 'Room'), ('pm', 'Private'), ('site', 'Site'), ('friends', 'Friends'))
@@ -3311,6 +3500,7 @@ def make_window_class(base: type, engine: Any) -> type:
                 prevent_main_window_auto_recreate=False)
             self._tabs = TABS if engine.prefs.get('tabs') else ()
             self._tab = 'room'                      # always opens ready to write to the room
+            self._mark: float | None = None         # the last time shown in the room chat
             self._peer: tuple | None = None         # ('pm', name) or ('site', id, name): the open conversation
             self._site_msgs: Any = None
             self._chat_texts: list = []
@@ -3456,6 +3646,12 @@ def make_window_class(base: type, engine: Any) -> type:
                 self._chat_texts.pop(0).delete()
             return made
 
+        def _time_line(self, text: str) -> None:
+            """The time, small and grey, on a line of its own: only now and then, never in front of the words."""
+            self._chat_texts.append(bui.textwidget(
+                parent=self._column, h_align='left', v_align='center', scale=0.4, size=(1300, 16), text=text,
+                shadow=0.0, flatness=1.0, color=TIME_COLOR, selectable=False, autoselect=False))
+
         def _message(self, head: str, body: str, color: Any, call: Any) -> None:
             """One chat message; a reply shows what it answers in a line of its own above it."""
             quote = reply_parse(body)
@@ -3499,6 +3695,8 @@ def make_window_class(base: type, engine: Any) -> type:
             self._show_tab(self._tab)
 
         def _open_peer(self, peer: tuple) -> None:
+            if peer[0] == 'pm':
+                peer = ('pm', engine.peer_key(peer[1]))
             self._peer = peer
             self._site_msgs = None
             self._set_reply(None)
@@ -3545,6 +3743,7 @@ def make_window_class(base: type, engine: Any) -> type:
                 msgs = list(bs.get_chat_messages())
             except Exception:
                 msgs = []
+            self._mark = None
             for msg, t in engine.timeline.aligned(msgs):
                 self._room_line(msg, t)
             if not msgs:
@@ -3561,7 +3760,10 @@ def make_window_class(base: type, engine: Any) -> type:
                 return
             body = split_line(msg)[1]
             head = msg[:len(msg) - len(body)]
-            self._message('%s  %s' % (clock(t), head) if t and engine.prefs.get('times') else head, body, (1, 1, 1),
+            if engine.prefs.get('times') and time_marks([t], self._mark)[0]:
+                self._mark = t
+                self._time_line(clock(t))
+            self._message(head, body, (1, 1, 1),
                           lambda w, m=msg: self._tap_line(m, w))
             if engine.translations.get(msg):
                 self._line('       \u21b3 ' + engine.translations[msg], TR_COLOR)
@@ -3606,14 +3808,15 @@ def make_window_class(base: type, engine: Any) -> type:
         def _bubbles(self, msgs: list, other: str) -> list:
             """msgs: [(text, time, mine)] -> rows with a line for every new day."""
             rows, day = [], ''
-            for text, at, out in msgs:
+            ends = group_ends([(clock(to_ts(at)), out) for _text, at, out in msgs])
+            for (text, at, out), end in zip(msgs, ends):
                 if day_of(at) != day:
                     day = day_of(at)
                     if day:
                         rows.append(row_day(tr('Today') if day == day_of(time.time()) else day))
                 body = said(text)
                 rows.append(row_bubble(
-                    body, clock(to_ts(at)), out, self._scroll_width - 14,
+                    body, clock(to_ts(at)) if end and engine.prefs.get('times') else '', out, self._scroll_width - 14,
                     lambda w, x=body, n=self._me() if out else other: self._text_menu(n, x, w),
                     lambda tw, x=body: self._entries.append({
                         'body': x.strip(), 'color': (1, 1, 1), 'widgets': [tw],
@@ -3622,11 +3825,16 @@ def make_window_class(base: type, engine: Any) -> type:
 
         def _draw_pm(self) -> None:
             here = {strip_icons(roster_name(e)) for e in self._get_roster()}
+            for name in list(engine.pms):       # one person, one conversation
+                engine.peer_key(name)
+            known = {n for p in engine.room_people() if p['names'] & set(engine.pms) for n in p['names']}
             bsm, width = on_bsm_server(), self._scroll_width_now()
             if self._peer is not None:
-                name = self._peer[1]
+                name = engine.pm_moved.get(self._peer[1], self._peer[1])
+                self._peer = ('pm', name)
+                self._roster = self._get_roster()
                 engine.pm_new.pop(name, None)
-                live = name in here
+                live = engine.client_id_of(name) is not None
                 top = self._head(name, tr('In this room') if live else tr('%s is not in this room now.') % name, live)
                 rows = self._bubbles([(m['text'], m['t'], m['out']) for m in engine.pms.get(name, [])], name)
                 self._cards(rows or [row_note(tr('No messages yet. Say hi!'), width)], top, end=True)
@@ -3641,8 +3849,8 @@ def make_window_class(base: type, engine: Any) -> type:
                 last = engine.pms[name][-1]
                 rows.append(row_person(name, (tr('you') + ': ' if last['out'] else '') + said(last['text'])[:70],
                                        write(name), name_color(name), when_text(last['t']), engine.pm_new.get(name, 0),
-                                       name in here))
-            others = sorted(here - engine.my_names() - set(engine.pms) - {''} -
+                                       engine.client_id_of(name) is not None))
+            others = sorted(here - engine.my_names() - set(engine.pms) - known - {''} -
                             {strip_icons(roster_name(e)) for e in self._get_roster() if e.get('client_id') == -1})
             if bsm and others:
                 rows.append(row_head(tr('In this room')))
@@ -3828,6 +4036,7 @@ def make_window_class(base: type, engine: Any) -> type:
             sender = line_sender(msg, engine_pm_icon())
             name = strip_icons(sender) if sender else ''
             items: list = []
+            at = engine.timeline.time_of(msg)
             if name:
                 items.append(('reply', '%s  %s' % (REPLY_ICON, tr('Reply to %s') % name)))
             items.append(('untranslate', tr('Hide translation')) if msg in engine.translations else
@@ -3839,6 +4048,8 @@ def make_window_class(base: type, engine: Any) -> type:
                 items.append(('pm', tr('Private message')))
             if name:
                 items.append(('mute', tr('Mute %s') % name))
+            if at:
+                items.append(('time', '%s  %s' % (tr('Time'), clock(at))))
             self._popup(widget, items, lambda c: self._line_pick(c, msg, name), width=240)
 
         def _line_pick(self, choice: str, msg: str, name: str) -> None:
@@ -4250,7 +4461,7 @@ STRINGS.update({
 # plugins/chat/engine.py: BSM Chat engine: watches the chat, keeps times / log / people, private messages, site messages and
 # ==================================================================================================
 CHAT_ID = 'bsm_chat'
-CHAT_VERSION = '1.0.0'
+CHAT_VERSION = '1.1.0'
 MESSAGES_API_PATH = '/api/plugin/messages/'        # live: GET threads; ?with=<id>; POST {with, text}
 FRIENDS_API_PATH = '/api/plugin/friends-live/?all=1'     # live: friends and where they play
 NOTIF_API_PATH = '/api/plugin/notifications/'      # live: GET list; POST {ids} = mark read
@@ -4272,7 +4483,9 @@ class ChatEngine:
         self.pm_store = PrivateChats(os.path.join(ctx.dir, 'private.json'))
         self.pms = self.pm_store.chats      # peer -> [{'t', 'out', 'text'}] (private messages inside the game)
         self.pm_new: dict = {}              # peer -> unread count
-        self._pm_pending: tuple | None = None
+        self._pm_pending: list = []         # what I sent and the server has not shown yet: [(peer, text, time)]
+        self._pm_last: tuple | None = None  # (sender, time, its row or None): a long message goes on in more lines
+        self.pm_moved: dict = {}            # peer -> the name its conversation has now
         self.site_threads: list | None = None
         self.site_unread = 0
         self.friends_down = False           # the site does not see the game servers right now
@@ -4357,7 +4570,7 @@ class ChatEngine:
 
     def is_muted_line(self, msg: str) -> bool:
         snd = line_sender(msg, engine_pm_icon())
-        return bool(snd) and strip_icons(snd) in set(self.prefs.get('muted'))
+        return bool(snd) and any(same_name(snd, m) or same_name(m, snd) for m in self.prefs.get('muted'))
 
     # ------------------------------------------------------------------ the game's on-screen chat
     def apply_screen_mode(self) -> None:
@@ -4421,11 +4634,42 @@ class ChatEngine:
         return out
 
     def client_id_of(self, name: str) -> int | None:
-        want = strip_icons(name).lower()
-        for n, cid in self.roster_names():
-            if n.lower() == want:
-                return cid
-        return None
+        person = find_person(name, self.room_people())
+        return person['cid'] if person is not None else None
+
+    def room_people(self) -> list:
+        """[{'cid', 'shown', 'names'}] of everyone in this room except the host: account and player names."""
+        out = []
+        try:
+            for ent in bs.get_game_roster() or []:
+                cid, players = ent.get('client_id'), ent.get('players') or []
+                if cid in (None, -1):
+                    continue
+                account = strip_icons(str(ent.get('display_string') or ''))
+                full = [strip_icons(str(p.get('name_full') or p.get('name') or '')) for p in players]
+                names = {account, *full, *(strip_icons(str(p.get('name') or '')) for p in players)} - {''}
+                out.append({'cid': cid, 'shown': full[0] if len(full) == 1 and full[0] else account, 'names': names})
+        except Exception:
+            pass
+        return out
+
+    def peer_key(self, name: str) -> str:
+        """The conversation a name belongs to. The server signs private messages with the account name (cut when it is
+        long), the player list shows the player's name: one person, so one conversation."""
+        name = strip_icons(name)
+        person = find_person(name, self.room_people())
+        if person is None:
+            near = [k for k in self.pms if same_name(name, k)]
+            return near[0] if len(near) == 1 else name
+        mine = [k for k in self.pms if k in person['names'] or any(same_name(k, n) for n in person['names'])]
+        whole = [k for k in mine if k in person['names']]
+        key = person['shown'] if person['shown'] in whole or not whole else whole[0]
+        for old in mine:
+            if old != key:              # kept apart before: put together
+                self.pms[key] = sorted(self.pms.get(key, []) + self.pms.pop(old), key=lambda m: m['t'])
+                self.pm_new[key] = self.pm_new.get(key, 0) + self.pm_new.pop(old, 0)
+                self.pm_moved[old] = key
+        return key
 
     # ------------------------------------------------------------------ sending
     def send(self, text: str, pm_to: str | None = None) -> bool:
@@ -4438,7 +4682,7 @@ class ChatEngine:
                 say(tr('%s is not in this room. Private messages work on BSM servers, inside one room.') % pm_to,
                     'warn')
                 return False
-            self._pm_pending = (pm_to, text)
+            self._pm_pending.append((self.peer_key(pm_to), text.strip(), time.time()))
             ok = send_chat('/pm %d %s' % (cid, text))
         else:
             ok = send_chat(text)
@@ -4450,14 +4694,29 @@ class ChatEngine:
         got = pm_parse(msg, engine_pm_icon())
         if got is None:
             return
-        sender, text = got
-        pend = self._pm_pending
-        if pend and pend[1] == text:
-            self._pm_pending = None
-            self.pms.setdefault(pend[0], []).append({'t': time.time(), 'out': True, 'text': text})
+        (sender, text), now = got, time.time()
+        body = split_line(msg)[1]
+        last, self._pm_last = self._pm_last, None
+        if last is not None and last[0] == sender and now - last[1] < 3.0 and body and not body.startswith(' '):
+            self._pm_last = (sender, now, last[2])      # the rest of a long message (only its first line is indented)
+            if last[2] is None:
+                return
+            last[2]['text'] = (last[2]['text'] + ' ' + text)[:400]
         else:
-            self.pms.setdefault(sender, []).append({'t': time.time(), 'out': False, 'text': text})
-            self.pm_new[sender] = self.pm_new.get(sender, 0) + 1
+            self._pm_pending = pend = [p for p in self._pm_pending if now - p[2] < 20.0]
+            key = self.peer_key(sender)
+            mine = any(same_name(sender, n) for n in self.my_names())
+            sent = next((p for p in pend if p[1] == text and p[0] != key), None) or (pend[0] if mine and pend else None)
+            if sent is not None:
+                pend.remove(sent)
+                self.pms.setdefault(sent[0], []).append({'t': now, 'out': True, 'text': sent[1]})
+            elif not mine:
+                row = {'t': now, 'out': False, 'text': text}
+                self.pms.setdefault(key, []).append(row)
+                self.pm_new[key] = self.pm_new.get(key, 0) + 1
+                self._pm_last = (sender, now, row)
+            if sent is not None or mine:
+                self._pm_last = (sender, now, None)
         self.pm_store.save(bool(self.prefs.get('log')))
         self.revision += 1
 
@@ -4795,7 +5054,7 @@ class ChatSettingsWindow(BsmWindow):
         rows.append(self.row_heading(tr('Chat window')))
         rows.append(self.row_check('tabs', tr('Tabs on top: Room, Private, Site, Friends'), p.get('tabs'),
                                    lambda v: self._set('tabs', bool(v))))
-        rows.append(self.row_check('times', tr('Show the time of each line'), p.get('times'),
+        rows.append(self.row_check('times', tr('Show the time in the chat'), p.get('times'),
                                    lambda v: self._set('times', bool(v))))
         rows.append(self.row_check('tap', tr('A tap on a line translates it'), p.get('tap_first'),
                                    lambda v: self._set('tap_first', bool(v))))
@@ -5014,8 +5273,9 @@ STRINGS.update({
         'افتح الدردشة بزر الدردشة في اللعبة. اضغط سطرًا أو لاعبًا: رد، ترجمة، نسخ، رسالة خاصة، كتم، تصويت طرد.',
         'Abre el chat con el botón del juego. Toca una línea o un jugador: responder, traducir, copiar, mensaje privado, silenciar, votar expulsión.'),
     'Chat window': ('Окно чата', 'Sohbet penceresi', 'نافذة الدردشة', 'Ventana de chat'),
-    'Show the time of each line': ('Показывать время каждой строки', 'Her satırın saatini göster',
-                                   'إظهار وقت كل سطر', 'Mostrar la hora de cada línea'),
+    'Time': ('Время', 'Saat', 'الوقت', 'Hora'),
+    'Show the time in the chat': ('Показывать время в чате', 'Sohbette saati göster',
+                                  'إظهار الوقت في الدردشة', 'Mostrar la hora en el chat'),
     'A tap on a line translates it': ('Нажатие на строку переводит её', 'Satıra dokunmak onu çevirir',
                                       'الضغط على السطر يترجمه', 'Tocar una línea la traduce'),
     'Translate into': ('Переводить на', 'Şu dile çevir', 'الترجمة إلى', 'Traducir al'),
@@ -5147,6 +5407,7 @@ class BsmChat(babase.Plugin):
         engine.start()
         if not ctx.passive:
             offer_link(ctx)
+            offer_family(ctx)
             babase.apptimer(59.0, lambda: check_for_update(ctx))
             self._update_timer = babase.AppTimer(6 * 3600.0, lambda: check_for_update(ctx), repeat=True)
 

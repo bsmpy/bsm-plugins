@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_servers 1.0.0 
+# bsm-plugin: bsm_servers 1.1.0 
 """BSM Servers: tabs in Gather > Public (All, BSM, My, Recent), recent servers in the pause menu, your own
 server groups, where friends and target players play, and match reminders.
 
@@ -963,6 +963,36 @@ def install_release(data: bytes, release: dict, path: str) -> str:
             pass
         return 'cannot write the plugin file'
     return 'ok'
+
+
+# ==================================================================================================
+# common/family.py: The other BSM plugins: which ones are missing, and when to say so. Pure Python: no game imports.
+# ==================================================================================================
+# One line about each plugin (translated where it is shown).
+FAMILY_ABOUT = {
+    'bsm_servers': 'BSM rooms, recent servers and your own server groups',
+    'bsm_chat': 'A better chat: private messages, reply, copy, translate',
+    'bsm_resources': 'Stadium, ball, grass and City in the BSM look',
+    'bsm_replays': 'Replays: seek, speed, pause, free camera',
+    'bsm_switcher': 'Several accounts, switch with one tap',
+    'bsm_shop': 'BSM items and the daily reward',
+}
+
+
+def family_present(folder: str, running) -> set:
+    """The BSM plugins on this device. running: ids that run now (they may live in another folder)."""
+    return {p for p in BSM_FAMILY if p in set(running) or os.path.isfile(os.path.join(folder, p + '.py'))}
+
+
+def family_listed(present: set, fresh) -> list:
+    """What the list shows: the missing ones, and those installed a moment ago (they still need the restart)."""
+    return [p for p in FAMILY_ABOUT if p not in present or p in set(fresh)]
+
+
+def family_hintable(present: set, seen) -> list:
+    """What a hint may speak about: missing and never had on this device."""
+    known = set(seen if isinstance(seen, (list, tuple)) else ())
+    return [p for p in FAMILY_ABOUT if p not in present and p not in known]
 
 
 # ==================================================================================================
@@ -2036,7 +2066,7 @@ class BsmWindow(bui.MainWindow):
 
     def rows_about(self, ctx: BsmContext) -> list:
         """The same footer in every BSM plugin window: BSM account link + version / update."""
-        rows: list = [self.row_space(14.0)]
+        rows: list = self.rows_family(ctx) + [self.row_space(14.0)]
         linked = bool(ctx.link_token())
         signed_in = bool(account_key())
 
@@ -2073,7 +2103,31 @@ class BsmWindow(bui.MainWindow):
         rows.append((48.0, build_version))
         return rows
 
+    def rows_family(self, ctx: BsmContext) -> list:
+        """"More BSM plugins": the ones that are not on this device, each with an Install button. [] when none."""
+        fresh = registry().setdefault('family_new', {})
+        listed = [] if ctx.passive else family_listed(_family_here(ctx), fresh)
+        if not listed:
+            return []
+        rows: list = [self.row_space(14.0), self.row_heading(tr('More BSM plugins'))]
+        for pid in listed:
+            stage, sub = fresh.get(pid), tr(FAMILY_ABOUT[pid])
+            if stage == 'done':
+                button = (tr('Restart'), lambda w, p=pid: offer_restart(tr('%s is installed.') % BSM_FAMILY[p], origin=w), 'go')
+                sub = tr('Works after the game is restarted') if babase.app.config.get('Auto Enable New Plugins', True) \
+                    else tr('Restart the game, then turn it on in Settings > Plugins')
+            elif stage == 'busy':
+                button = (tr('Downloading...'), None, 'off')
+            else:
+                button = (tr('Install'), lambda p=pid: self._install_pressed(ctx, p), 'go')
+            rows.append(self.row_line('more_' + pid, BSM_FAMILY[pid], sub, [button]))
+        return rows
+
     # ---- footer actions
+    def _install_pressed(self, ctx: BsmContext, plugin_id: str) -> None:
+        bui.getsound('click01').play()
+        install_family(ctx, plugin_id, self._refresh_if_alive)
+
     def _link_pressed(self, ctx: BsmContext, btn: bui.Widget, linked: bool, signed_in: bool) -> None:
         if not signed_in:
             say(tr('Sign in to a game account first.'), 'error')
@@ -2229,6 +2283,67 @@ def check_for_update(ctx: BsmContext, manual: bool = False, refresh: Callable[[]
     ctx.site_json('%s?id=%s' % (VERSION_API_PATH, ctx.plugin_id), got)
 
 
+def _family_here(ctx: BsmContext) -> set:
+    return family_present(os.path.dirname(ctx.plugin_file), registry().get('plugins', {}))
+
+
+def offer_family(ctx: BsmContext) -> None:
+    """One short line about the other BSM plugins: once on this device for all of them together, in the main menu only,
+    and never about a plugin the player had and removed."""
+    reg = registry()
+    here = _family_here(ctx)
+    seen = ctx.state.get('family_seen')
+    known = set(seen if isinstance(seen, list) else ())
+    if here - known:
+        ctx.state.set('family_seen', sorted(here | known))
+    if ctx.passive or reg.get('family_hint') or ctx.state.get('family_hinted'):
+        return
+
+    def look() -> None:
+        if reg.get('family_hint') is True:
+            return
+        if ctx.state.get('family_hinted') or not family_hintable(_family_here(ctx), ctx.state.get('family_seen')):
+            reg['family_hint'] = True
+        elif babase.apptime() > 75.0 and in_main_menu() and not link_busy():
+            reg['family_hint'] = True
+            ctx.state.set('family_hinted', int(time.time()))
+            say(tr('There are more BSM plugins: Settings > Plugins > %s > Settings.') % ctx.name)
+    reg['family_hint'] = bui.AppTimer(5.0, look, repeat=True)
+
+
+def install_family(ctx: BsmContext, plugin_id: str, refresh: Callable[[], Any]) -> None:
+    """Install another BSM plugin after the player's tap: the same signed release and the same checks as an update."""
+    fresh = registry().setdefault('family_new', {})
+    if fresh.get(plugin_id):
+        return
+    fresh[plugin_id] = 'busy'
+    refresh()
+    path = os.path.join(os.path.dirname(ctx.plugin_file), plugin_id + '.py')
+
+    def work() -> str:
+        answer = http_json(site(), '%s?id=%s' % (VERSION_API_PATH, plugin_id), context=ctx.ssl_context(),
+                           user_agent=ctx.user_agent())
+        release = check_release(answer, plugin_id, '0', BSM_PUBKEY_HEX)
+        if release is None:
+            return 'no release'
+        return install_release(ctx.site_get(release['url'], MAX_PLUGIN_BYTES), release, path)
+
+    def done(res: Any) -> None:
+        if res == 'ok':
+            fresh[plugin_id] = 'done'
+            known = ctx.state.get('family_seen')
+            ctx.state.set('family_seen', sorted(set(known if isinstance(known, list) else ()) | {plugin_id}))
+            bui.getsound('ding').play()
+            refresh()
+            offer_restart(tr('%s is installed.') % BSM_FAMILY[plugin_id])
+        else:
+            fresh.pop(plugin_id, None)
+            say(tr('%s could not be installed. Nothing was changed.') % BSM_FAMILY[plugin_id], 'error')
+            refresh()
+
+    run_bg(work, done)
+
+
 def offer_update(ctx: BsmContext, origin: bui.Widget | None = None,
                  refresh: Callable[[], Any] | None = None) -> None:
     release = ctx.update
@@ -2261,6 +2376,43 @@ def _install_update(ctx: BsmContext, release: dict, refresh: Callable[[], Any] |
 
 
 STRINGS.update({
+    'More BSM plugins': ('Другие плагины BSM', 'Diğer BSM eklentileri', 'إضافات BSM أخرى', 'Más plugins de BSM'),
+    'Install': ('Установить', 'Kur', 'تثبيت', 'Instalar'),
+    '%s is installed.': ('%s установлен.', '%s kuruldu.', 'تم تثبيت %s.', '%s está instalado.'),
+    '%s could not be installed. Nothing was changed.': (
+        'Не удалось установить %s. Ничего не изменено.', '%s kurulamadı. Hiçbir şey değişmedi.',
+        'تعذّر تثبيت %s. لم يتغير شيء.', 'No se pudo instalar %s. No se cambió nada.'),
+    'Works after the game is restarted': (
+        'Заработает после перезапуска игры', 'Oyun yeniden başlatılınca çalışır', 'تعمل بعد إعادة تشغيل اللعبة',
+        'Funciona después de reiniciar el juego'),
+    'Restart the game, then turn it on in Settings > Plugins': (
+        'Перезапустите игру и включите его в Настройки > Плагины',
+        'Oyunu yeniden başlatın, sonra Ayarlar > Eklentiler bölümünden açın',
+        'أعد تشغيل اللعبة ثم فعّلها من الإعدادات > الإضافات', 'Reinicia el juego y actívalo en Ajustes > Plugins'),
+    'There are more BSM plugins: Settings > Plugins > %s > Settings.': (
+        'Есть и другие плагины BSM: Настройки > Плагины > %s > Настройки.',
+        'Başka BSM eklentileri de var: Ayarlar > Eklentiler > %s > Ayarlar.',
+        'توجد إضافات BSM أخرى: الإعدادات > الإضافات > %s > الإعدادات.',
+        'Hay más plugins de BSM: Ajustes > Plugins > %s > Ajustes.'),
+    'BSM rooms, recent servers and your own server groups': (
+        'Комнаты BSM, недавние серверы и свои группы серверов', 'BSM odaları, son sunucular ve kendi sunucu gruplarınız',
+        'غرف BSM والسيرفرات الأخيرة ومجموعاتك الخاصة', 'Salas BSM, servidores recientes y tus propios grupos'),
+    'A better chat: private messages, reply, copy, translate': (
+        'Удобный чат: личные сообщения, ответ, копирование, перевод',
+        'Daha iyi sohbet: özel mesaj, yanıt, kopyalama, çeviri', 'دردشة أفضل: رسائل خاصة ورد ونسخ وترجمة',
+        'Un chat mejor: mensajes privados, responder, copiar, traducir'),
+    'Stadium, ball, grass and City in the BSM look': (
+        'Стадион, мяч, газон и Сити в стиле BSM', 'BSM tarzında stadyum, top, çim ve City',
+        'الملعب والكرة والعشب وCity بمظهر BSM', 'Estadio, balón, césped y City con el estilo BSM'),
+    'Replays: seek, speed, pause, free camera': (
+        'Повторы: перемотка, скорость, пауза, свободная камера', 'Tekrarlar: sarma, hız, duraklatma, serbest kamera',
+        'الإعادات: تقديم وسرعة وإيقاف وكاميرا حرة', 'Repeticiones: avanzar, velocidad, pausa, cámara libre'),
+    'Several accounts, switch with one tap': (
+        'Несколько аккаунтов, смена одним нажатием', 'Birden çok hesap, tek dokunuşla geçiş',
+        'عدة حسابات والتبديل بضغطة واحدة', 'Varias cuentas, cambia con un toque'),
+    'BSM items and the daily reward': (
+        'Предметы BSM и ежедневная награда', 'BSM eşyaları ve günlük ödül', 'عناصر BSM والمكافأة اليومية',
+        'Objetos BSM y la recompensa diaria'),
     'BSM Mod is on and already has %s, so %s stays off. To use it, turn BSM Mod off in Settings > Plugins and restart the game.': (
         'BSM Mod включён и уже умеет %s, поэтому %s не работает. Чтобы пользоваться им, выключите BSM Mod в '
         'Настройки > Плагины и перезапустите игру.',
@@ -2836,7 +2988,7 @@ class RetryJoin:
 # plugins/servers/engine.py: BSM Servers engine: BSM list, recent servers, my servers, tabs in Gather > Public, pause-menu button,
 # ==================================================================================================
 SERVERS_ID = 'bsm_servers'
-SERVERS_VERSION = '1.0.0'
+SERVERS_VERSION = '1.1.0'
 PREF_DEFAULTS = {'browser_tabs': True, 'pause_recent': True, 'reminders': True, 'target_notices': True,
                  'tab': 'all', 'manual_retry': True, 'retry_every': 0}
 _INJECTED_INDEX = 900000
@@ -3807,6 +3959,7 @@ class BsmServers(babase.Plugin):
         engine.start()
         if not ctx.passive:
             offer_link(ctx)
+            offer_family(ctx)
             babase.apptimer(61.0, lambda: check_for_update(ctx))
             self._update_timer = babase.AppTimer(6 * 3600.0, lambda: check_for_update(ctx), repeat=True)
 
