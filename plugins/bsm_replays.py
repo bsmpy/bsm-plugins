@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_replays 1.1.0 
+# bsm-plugin: bsm_replays 1.2.0 
 """BSM Replays: a toolbar while watching a replay (seek, speed, pause), a free camera (replays only), a small
 movie maker, Save moment in the pause menu, and share / import replays.
 
@@ -77,7 +77,7 @@ BSM_EXTRA_MODES = ('volleyball', 'basketball')
 # The server's own lines meant for plugins only ("BSM: " + U+2063 + "BSM..."): never shown to the player.
 PLUGIN_LINE_PREFIX = 'BSM: \u2063BSM'
 
-# The six plugins of the family (id -> display name).
+# The seven plugins of the family (id -> display name).
 BSM_FAMILY = {
     'bsm_switcher': 'BSM Switcher',
     'bsm_resources': 'BSM Resources',
@@ -85,6 +85,7 @@ BSM_FAMILY = {
     'bsm_chat': 'BSM Chat',
     'bsm_servers': 'BSM Servers',
     'bsm_replays': 'BSM Replays',
+    'bsm_plugins': 'BSM Plugins',
 }
 
 # Windows restart helper (run hidden by common.game.restart_game): waits until the game process has exited,
@@ -974,6 +975,7 @@ FAMILY_ABOUT = {
     'bsm_replays': 'Replays: seek, speed, pause, free camera',
     'bsm_switcher': 'Several accounts, switch with one tap',
     'bsm_shop': 'BSM items and the daily reward',
+    'bsm_plugins': 'A larger, clearer plugin list: ticks, settings and links',
 }
 
 
@@ -1151,6 +1153,20 @@ def in_main_menu() -> bool:
     try:
         from bascenev1lib.mainmenu import MainMenuSession
         return host_info() is None and isinstance(bs.get_foreground_host_session(), MainMenuSession)
+    except Exception:
+        return False
+
+
+def calm_moment() -> bool:
+    """True in the main menu or in this device's own lobby (choosing characters): never in a match, a replay or on a
+    server."""
+    try:
+        from bascenev1lib.activity.multiteamjoin import MultiTeamJoinActivity
+        from bascenev1lib.mainmenu import MainMenuSession
+        if host_info() is not None:
+            return False
+        return isinstance(bs.get_foreground_host_session(), MainMenuSession) or \
+            isinstance(bs.get_foreground_host_activity(), (bs.JoinActivity, MultiTeamJoinActivity))
     except Exception:
         return False
 
@@ -2408,6 +2424,11 @@ STRINGS.update({
     'Several accounts, switch with one tap': (
         'Несколько аккаунтов, смена одним нажатием', 'Birden çok hesap, tek dokunuşla geçiş',
         'عدة حسابات والتبديل بضغطة واحدة', 'Varias cuentas, cambia con un toque'),
+    'A larger, clearer plugin list: ticks, settings and links': (
+        'Крупный и понятный список плагинов: галочки, настройки и ссылки',
+        'Daha büyük ve anlaşılır eklenti listesi: işaretler, ayarlar ve bağlantılar',
+        'قائمة إضافات أكبر وأوضح: علامات وإعدادات وروابط',
+        'Una lista de plugins más grande y clara: casillas, ajustes y enlaces'),
     'BSM items and the daily reward': (
         'Предметы BSM и ежедневная награда', 'BSM eşyaları ve günlük ödül', 'عناصر BSM والمكافأة اليومية',
         'Objetos BSM y la recompensa diaria'),
@@ -2860,10 +2881,73 @@ def far_apart(a, b, eps: float = 0.01) -> bool:
 
 
 # ==================================================================================================
+# plugins/replays/goals.py: BSM Replays, "Your goals": which of the player's last goals are inside a replay on this device, and where.
+# ==================================================================================================
+GOALS_PATH = '/api/plugin/my-goals/'
+GOAL_BEFORE = 10.0              # start watching this many seconds before the goal
+MAX_GOALS = 5
+MAX_RECORDING = 6 * 3600.0
+MODE_NAMES = {'7v7': '6v6'}
+
+
+class Recordings:
+    """Replay name -> when its recording started (the game does not write that down)."""
+
+    def __init__(self, path: str):
+        self.path = path
+
+    def all(self) -> dict:
+        d = read_json(self.path, {})
+        return {k: float(v) for k, v in d.items() if isinstance(v, (int, float)) and not isinstance(v, bool)} \
+            if isinstance(d, dict) else {}
+
+    def started(self, name: str, at: float | None) -> None:
+        d = self.all()
+        d.pop(name, None)
+        if at:
+            d[name] = round(at, 1)
+        write_json(self.path, dict(list(d.items())[-200:]))
+
+    def copied(self, src: str, dst: str) -> None:
+        self.started(dst, self.all().get(src))
+
+
+def goals_here(answer, started: dict, replays: list) -> list:
+    """[{'name', 'seek', 'title', 'at'}], newest first. replays: list_replays()."""
+    out: list = []
+    matches = answer.get('matches') if isinstance(answer, dict) else None
+    for m in (matches if isinstance(matches, list) else [])[:10]:
+        if not isinstance(m, dict) or not isinstance(m.get('ended_at'), (int, float)):
+            continue
+        for g in (m.get('goals') if isinstance(m.get('goals'), list) else [])[:20]:
+            left = g.get('before_end') if isinstance(g, dict) else None
+            if not isinstance(left, (int, float)) or isinstance(left, bool) or not 0 <= left < MAX_RECORDING:
+                continue
+            at = m['ended_at'] - left
+            for name, _size, end in replays:
+                start = started.get(name)
+                if start is None or not start < at < end or end - start > MAX_RECORDING:
+                    continue
+                mode = str(m.get('mode') or '')[:12]
+                score = g.get('score')
+                if isinstance(score, (list, tuple)) and len(score) == 2:
+                    score = '%s:%s' % tuple(score)
+                out.append({'name': name, 'seek': max(0.0, at - start - GOAL_BEFORE), 'at': at,
+                            'title': '   '.join(x for x in (MODE_NAMES.get(mode, mode), str(score or '')[:9]) if x)})
+                break
+    out.sort(key=lambda r: -r['at'])
+    return out[:MAX_GOALS]
+
+
+def goal_when(at: float) -> str:
+    return time.strftime('%d.%m %H:%M', time.localtime(at))
+
+
+# ==================================================================================================
 # plugins/replays/engine.py: BSM Replays engine: toolbar while a replay plays, free camera (replays only), movie maker, Save moment,
 # ==================================================================================================
 REPLAYS_ID = 'bsm_replays'
-REPLAYS_VERSION = '1.1.0'
+REPLAYS_VERSION = '1.2.0'
 PREF_DEFAULTS = {'toolbar': True, 'free_cam': True, 'pause_save': True, 'watch_button': True}
 
 
@@ -2878,6 +2962,10 @@ class ReplaysEngine:
     def __init__(self, ctx: BsmContext):
         self.ctx = ctx
         self.moments = Moments(os.path.join(ctx.dir, 'moments.json'))
+        self.recordings = Recordings(os.path.join(ctx.dir, 'recordings.json'))
+        self.goals: Any = None                   # the site's last answer about the player's goals
+        self._goals_asked = -1e9
+        self._seek_to: float | None = None       # watch(name, seek): one time
         self.movie = Movie()
         self._prefs_file = os.path.join(ctx.dir, 'prefs.json')
         self.revision = 0
@@ -2981,6 +3069,8 @@ class ReplaysEngine:
         if key != self._session_key:
             self._session_key = key
             self.recording_t0 = time.time() if key is not None and not bs.is_in_replay() else None
+            if self.recording_t0 is not None:
+                self.recordings.started(LAST_REPLAY, self.recording_t0)
 
     # ------------------------------------------------------------------ toolbar
     def _kill_bar(self) -> None:
@@ -3312,6 +3402,7 @@ class ReplaysEngine:
             say(tr('The replay could not be saved.'), 'error')
             return
         name = os.path.basename(dst)[:-4]
+        self.recordings.copied(LAST_REPLAY, name)
         if last2:
             self.moments.mark(name, moment_seek(self.recording_t0, time.time()))
         bui.getsound('gunCocking').play()
@@ -3342,7 +3433,8 @@ class ReplaysEngine:
         if self._seeked or self._opened is None or time.time() - self._opened[1] > 20:
             return
         self._seeked = True
-        seek = self.moments.seek_of(self._opened[0])
+        seek = self.moments.seek_of(self._opened[0]) if self._seek_to is None else self._seek_to
+        self._seek_to = None
         if seek > 1.0:
             for step in seek_steps(seek):
                 bs.seek_replay(step)
@@ -3350,7 +3442,23 @@ class ReplaysEngine:
                 say(tr('Jumped to the saved moment (%d:%02d).') % (int(seek) // 60, int(seek) % 60))
 
     # ------------------------------------------------------------------ watch / export / share / import
-    def watch(self, name: str) -> None:
+    def ask_goals(self) -> None:
+        """Ask the site for the player's last goals: when the window opens, at most once a minute."""
+        if self.ctx.passive or not self.ctx.link_token() or time.monotonic() - self._goals_asked < 60.0:
+            return
+        self._goals_asked = time.monotonic()
+
+        def got(res: Any) -> None:
+            if isinstance(res, dict) and res != self.goals:
+                self.goals = res
+                self.revision += 1
+        self.ctx.site_json(GOALS_PATH, got, auth=True)
+
+    def my_goals(self, replays: list) -> list:
+        return goals_here(self.goals, self.recordings.all(), replays)
+
+    def watch(self, name: str, seek: float | None = None) -> None:
+        self._seek_to = seek
         path = os.path.join(replays_dir(), name + '.brp')
         if not os.path.exists(path):
             say(tr('That replay is not there any more.'), 'error')
@@ -3724,6 +3832,7 @@ class ReplaysWindow(BsmWindow):
         self._shown: Any = None
         super().__init__(transition=transition, origin_widget=origin_widget)
         self._poll_timer = bui.AppTimer(0.5, bui.WeakCallStrict(self._poll), repeat=True)
+        replays_engine().ask_goals()
 
     def _signature(self) -> tuple:
         eng = replays_engine()
@@ -3744,8 +3853,15 @@ class ReplaysWindow(BsmWindow):
         rows.append(self.row_info(tr('While a replay plays, a toolbar at the bottom gives seek, speed, pause and a '
                                      'free camera with a small movie maker. Save moment is in the pause menu.'),
                                   scale=0.66))
-        rows.append(self.row_heading(tr('Your replays')))
         reps = list_replays(replays_dir(), with_last=True)[:30]
+        goals = eng.my_goals(reps)
+        if goals:
+            rows.append(self.row_heading(tr('Your goals')))
+        for i, g in enumerate(goals):
+            rows.append(self.row_line('g%d' % i, g['title'], sub=goal_when(g['at']), height=50,
+                                      buttons=[(tr('Watch'), lambda g=g: eng.watch(g['name'], g['seek']), 'go'),
+                                               (tr('Share'), lambda g=g: eng.share(g['name']), 'second')]))
+        rows.append(self.row_heading(tr('Your replays')))
         for i, (name, size, mtime) in enumerate(reps):
             title = tr('Last game (not saved yet)') if name == '__lastReplay' else name
             sub = '%s \u00b7 %s' % (time.strftime('%d.%m %H:%M', time.localtime(mtime)), size_text(size))
@@ -3802,6 +3918,8 @@ STRINGS.update({
         'حفظ اللحظة في قائمة الإيقاف.',
         'Mientras se reproduce una repetición, una barra abajo ofrece avanzar, velocidad, pausa y una cámara libre '
         'con un pequeño editor de películas. Guardar momento está en el menú de pausa.'),
+    'Share': ('Поделиться', 'Paylaş', 'مشاركة', 'Compartir'),
+    'Your goals': ('Ваши голы', 'Gollerin', 'أهدافك', 'Tus goles'),
     'Your replays': ('Ваши повторы', 'Tekrarlarınız', 'إعاداتك', 'Tus repeticiones'),
     'Last game (not saved yet)': ('Последняя игра (ещё не сохранена)', 'Son oyun (henüz kaydedilmedi)',
                                   'آخر لعبة (لم تُحفظ بعد)', 'Última partida (aún sin guardar)'),

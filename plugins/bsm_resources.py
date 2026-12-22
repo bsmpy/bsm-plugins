@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_resources 1.1.0 
+# bsm-plugin: bsm_resources 1.2.0 
 """BSM Resources: BSM resource packs (stadium, goals, ball, grass) as one list of ticks.
 
 Settings > Advanced > Plugins > BSM Resources > Settings. Every pack is signed by BSM (Ed25519) and each file
@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any, Callable
 
@@ -77,7 +78,7 @@ BSM_EXTRA_MODES = ('volleyball', 'basketball')
 # The server's own lines meant for plugins only ("BSM: " + U+2063 + "BSM..."): never shown to the player.
 PLUGIN_LINE_PREFIX = 'BSM: \u2063BSM'
 
-# The six plugins of the family (id -> display name).
+# The seven plugins of the family (id -> display name).
 BSM_FAMILY = {
     'bsm_switcher': 'BSM Switcher',
     'bsm_resources': 'BSM Resources',
@@ -85,6 +86,7 @@ BSM_FAMILY = {
     'bsm_chat': 'BSM Chat',
     'bsm_servers': 'BSM Servers',
     'bsm_replays': 'BSM Replays',
+    'bsm_plugins': 'BSM Plugins',
 }
 
 # Windows restart helper (run hidden by common.game.restart_game): waits until the game process has exited,
@@ -974,6 +976,7 @@ FAMILY_ABOUT = {
     'bsm_replays': 'Replays: seek, speed, pause, free camera',
     'bsm_switcher': 'Several accounts, switch with one tap',
     'bsm_shop': 'BSM items and the daily reward',
+    'bsm_plugins': 'A larger, clearer plugin list: ticks, settings and links',
 }
 
 
@@ -1151,6 +1154,20 @@ def in_main_menu() -> bool:
     try:
         from bascenev1lib.mainmenu import MainMenuSession
         return host_info() is None and isinstance(bs.get_foreground_host_session(), MainMenuSession)
+    except Exception:
+        return False
+
+
+def calm_moment() -> bool:
+    """True in the main menu or in this device's own lobby (choosing characters): never in a match, a replay or on a
+    server."""
+    try:
+        from bascenev1lib.activity.multiteamjoin import MultiTeamJoinActivity
+        from bascenev1lib.mainmenu import MainMenuSession
+        if host_info() is not None:
+            return False
+        return isinstance(bs.get_foreground_host_session(), MainMenuSession) or \
+            isinstance(bs.get_foreground_host_activity(), (bs.JoinActivity, MultiTeamJoinActivity))
     except Exception:
         return False
 
@@ -2408,6 +2425,11 @@ STRINGS.update({
     'Several accounts, switch with one tap': (
         'Несколько аккаунтов, смена одним нажатием', 'Birden çok hesap, tek dokunuşla geçiş',
         'عدة حسابات والتبديل بضغطة واحدة', 'Varias cuentas, cambia con un toque'),
+    'A larger, clearer plugin list: ticks, settings and links': (
+        'Крупный и понятный список плагинов: галочки, настройки и ссылки',
+        'Daha büyük ve anlaşılır eklenti listesi: işaretler, ayarlar ve bağlantılar',
+        'قائمة إضافات أكبر وأوضح: علامات وإعدادات وروابط',
+        'Una lista de plugins más grande y clara: casillas, ajustes y enlaces'),
     'BSM items and the daily reward': (
         'Предметы BSM и ежедневная награда', 'BSM eşyaları ve günlük ödül', 'عناصر BSM والمكافأة اليومية',
         'Objetos BSM y la recompensa diaria'),
@@ -3613,10 +3635,357 @@ class PackageAssets:
 
 
 # ==================================================================================================
+# plugins/resources/smooth.py: BSM Resources: "Smoother game" for weak phones. Pure Python: no game imports.
+# ==================================================================================================
+# 1.7 has the texture setting, 1.8 has edge smoothing (MSAA) instead: only what this game knows is touched.
+SMOOTH_VALUES = {'Graphics Quality': 'Low', 'Texture Quality': 'Low', 'MSAA': 'Off'}
+
+
+class SmoothGame:
+    def __init__(self, path: str):
+        self.path = path
+
+    def _saved(self) -> dict:
+        doc = read_json(self.path, {})
+        return {k: v for k, v in doc.items() if k in SMOOTH_VALUES and isinstance(v, dict) and 'had' in v} \
+            if isinstance(doc, dict) else {}
+
+    def is_on(self, cfg) -> bool:
+        return any(cfg.get(k) == SMOOTH_VALUES[k] for k in self._saved())
+
+    def turn_on(self, cfg, known_keys) -> bool:
+        """False when the old values could not be written down; then nothing is changed."""
+        if self.is_on(cfg):
+            return True
+        keys = [k for k in SMOOTH_VALUES if k in set(known_keys)]
+        if not keys or not write_json(self.path, {k: {'had': k in cfg, 'was': cfg.get(k)} for k in keys}):
+            return False
+        for k in keys:
+            cfg[k] = SMOOTH_VALUES[k]
+        return True
+
+    def turn_off(self, cfg) -> None:
+        for k, old in self._saved().items():
+            if cfg.get(k) != SMOOTH_VALUES[k]:
+                continue
+            if old['had']:
+                cfg[k] = old.get('was')
+            else:
+                cfg.pop(k, None)
+        remove_file(self.path)
+
+
+# ==================================================================================================
+# plugins/resources/touch.py: BSM Resources: own touch buttons for football, for volleyball and basketball, and for the City. Pure Python.
+# ==================================================================================================
+TOUCH_KEYS = ('Touch Movement Control Type', 'Touch Action Control Type', 'Touch Controls Scale Movement',
+              'Touch Controls Scale Actions', 'Touch Controls Swipe Hidden', 'Touch DPad X', 'Touch DPad Y',
+              'Touch Buttons X', 'Touch Buttons Y')
+_ROOM_KIND = {43231: 'ball', 43229: 'ball', 43276: 'city'}
+_NOT_FOR = (43270, 43275)       # chess and Mafia: the usual layout
+
+
+def room_kind(port) -> str | None:
+    """'football', 'ball' or 'city' for a BSM room; None where the usual layout stays."""
+    if not isinstance(port, int) or port in _NOT_FOR:
+        return None
+    return _ROOM_KIND.get(port, 'football')
+
+
+class TouchLayouts:
+    def __init__(self, path: str):
+        self.path = path
+        doc = read_json(path, {})
+        self.doc: dict = doc if isinstance(doc, dict) else {}
+
+    @staticmethod
+    def _read(cfg) -> dict:
+        return {k: cfg[k] for k in TOUCH_KEYS if k in cfg}
+
+    def _put(self, cfg, layout) -> bool:
+        """True when something changed."""
+        layout = layout if isinstance(layout, dict) else {}
+        before = self._read(cfg)
+        for k in TOUCH_KEYS:
+            if isinstance(layout.get(k), (str, int, float)):
+                cfg[k] = layout[k]
+            else:
+                cfg.pop(k, None)            # was never set: the game's own default
+        return self._read(cfg) != before
+
+    @property
+    def on(self) -> bool:
+        return self.doc.get('on') is True
+
+    @property
+    def active(self) -> str | None:
+        return self.doc.get('active') or None
+
+    def enter(self, kind: str | None, cfg) -> bool:
+        """The player is in a room of this kind now (None: in none). True when the buttons have to be applied."""
+        kind = kind if self.on else None
+        if kind == self.active:
+            return False
+        doc = dict(self.doc, kinds=dict(self.doc.get('kinds') or {}))
+        now = self._read(cfg)
+        if self.active:
+            doc['kinds'][self.active] = now
+        else:
+            doc['usual'] = now
+        doc['active'] = kind
+        if not write_json(self.path, doc):
+            return False                    # not written down: then nothing is touched
+        self.doc = doc
+        return self._put(cfg, doc['kinds'].get(kind, doc['usual']) if kind else doc['usual'])
+
+    def set_on(self, value: bool, cfg) -> bool:
+        """True when the buttons have to be applied."""
+        changed = self.enter(None, cfg)
+        doc = dict(self.doc, on=bool(value))
+        if write_json(self.path, doc):
+            self.doc = doc
+        return changed
+
+
+# ==================================================================================================
+# plugins/resources/playerinfo.py: BSM Resources, player card: the site's answer turned into lines to show. Pure Python: no game imports.
+# ==================================================================================================
+PROFILE_PATH = '/api/plugin/profile/'
+PLAYER_PATH = '/api/plugin/player/'
+SEARCH_PATH = '/api/plugin/players/search/'
+CARD_MODES = (('3v3', '3v3'), ('4v4', '4v4'), ('1v1', '1v1'), ('7v7', '6v6'), ('volley', 'Volleyball'),
+              ('basket', 'Basketball'))
+
+
+def _plain(value, limit: int = 40) -> str:
+    """Text from the site as one short safe line."""
+    if not isinstance(value, (str, int, float)) or isinstance(value, bool):
+        return ''
+    out = ' '.join(''.join(c if c.isprintable() else ' ' for c in str(value)).split()).lstrip('{')
+    return out if len(out) <= limit else out[:limit - 3] + '...'
+
+
+def mode_name(mode) -> str:
+    known = dict(CARD_MODES).get(mode) if isinstance(mode, str) else None
+    return tr(known) if known else _plain(mode, 16)
+
+
+def card_of(answer) -> dict | None:
+    """{'name', 'code', 'facts': [str], 'ratings': [(mode, elo, place)], 'matches': [(title, sub, result)]} or None."""
+    if not isinstance(answer, dict) or not answer.get('ok') or not _plain(answer.get('name') or answer.get('code')):
+        return None
+    facts = []
+    tier, league, club = _plain(answer.get('tier'), 6), _plain(answer.get('league'), 24), answer.get('club')
+    if tier:
+        facts.append(tr('Tier %s') % tier)
+    if league:
+        facts.append(league)
+    if isinstance(club, dict) and _plain(club.get('name') or club.get('tag')):
+        tag, name = _plain(club.get('tag'), 8), _plain(club.get('name'), 28)
+        facts.append('[%s] %s' % (tag, name) if tag and name else tag or name)
+    elo = answer.get('elo') if isinstance(answer.get('elo'), dict) else {}
+    place = answer.get('place') if isinstance(answer.get('place'), dict) else {}
+    order = [m for m, _n in CARD_MODES]
+    ratings = [(mode_name(m), int(v), int(place[m]) if isinstance(place.get(m), int) else 0)
+               for m, v in sorted(elo.items(), key=lambda x: order.index(x[0]) if x[0] in order else 99)
+               if isinstance(v, (int, float)) and not isinstance(v, bool)]
+    matches = []
+    last = answer.get('last_matches')
+    for m in (last if isinstance(last, list) else [])[:5]:
+        if not isinstance(m, dict):
+            continue
+        at, goals, assists, delta = m.get('at'), m.get('goals'), m.get('assists'), m.get('rating_delta')
+        more = [time.strftime('%d.%m %H:%M', time.localtime(at))] if isinstance(at, (int, float)) and 0 < at < 4e9 else []
+        if isinstance(goals, int) and goals > 0:
+            more.append(tr('goals: %d') % goals)
+        if isinstance(assists, int) and assists > 0:
+            more.append(tr('assists: %d') % assists)
+        if m.get('mvp') is True:
+            more.append('MVP')
+        if isinstance(delta, (int, float)) and delta:
+            more.append('ELO %+d' % delta)
+        result = m.get('result') if m.get('result') in ('W', 'L', 'D') else ''
+        matches.append(('%s   %s' % (mode_name(m.get('mode')), _plain(m.get('score'), 9)), ' \u00b7 '.join(more), result))
+    return {'name': _plain(answer.get('name')) or _plain(answer.get('code')), 'code': _plain(answer.get('code'), 16),
+            'facts': facts, 'ratings': ratings, 'matches': matches}
+
+
+def found_of(answer) -> list:
+    """[(name, code, line under it)] of a search."""
+    items = answer.get('items') if isinstance(answer, dict) else None
+    out = []
+    for it in (items if isinstance(items, list) else [])[:8]:
+        if not isinstance(it, dict) or not _plain(it.get('code')):
+            continue
+        code = _plain(it['code'], 16)
+        sub = [code]
+        if _plain(it.get('tier'), 6):
+            sub.append(tr('Tier %s') % _plain(it['tier'], 6))
+        if it.get('online') is True:
+            sub.append(tr('plays now: %s') % _plain(it.get('server'), 30))
+        out.append((_plain(it.get('name')) or code, code, ' \u00b7 '.join(sub)))
+    return out
+
+
+# ==================================================================================================
+# plugins/resources/playerpage.py: BSM Resources: the page "Player card": your own card, and the public card of any player you search for.
+# ==================================================================================================
+_RESULT = {'W': ('Won', COLOR_ROW_ON), 'L': ('Lost', (0.9, 0.35, 0.35)), 'D': ('Draw', COLOR_ROW_TEXT)}
+
+COLOR_ROW_SUB = (0.7, 0.7, 0.7)
+
+
+class PlayerCardWindow(BsmWindow):
+    TITLE = 'Player card'
+
+    def __init__(self, transition: str | None = 'in_right', origin_widget: bui.Widget | None = None):
+        self._card: dict | None = None
+        self._found: list | None = None
+        self._words = ''
+        self._note = ''
+        self._asked = 0                 # only the answer to the last question is shown
+        super().__init__(transition=transition, origin_widget=origin_widget)
+        if BsmContext.current.link_token():
+            self._ask_site(PROFILE_PATH)
+
+    def _ask_site(self, path: str, search: bool = False) -> None:
+        self._asked += 1
+        number = self._asked
+        self._note, self._card = tr('Loading...'), None
+        if search:
+            self._found = None
+
+        def got(res: Any) -> None:
+            if number != self._asked or not self.alive():
+                return
+            self._note = ''
+            if search:
+                self._found = found_of(res)
+                if isinstance(res, Exception):
+                    self._note = tr('No connection to the BSM site. Try again later.')
+                elif not self._found:
+                    self._note = tr('Nobody was found.')
+            else:
+                self._card = card_of(res)
+                if self._card is None:
+                    self._note = tr('No connection to the BSM site. Try again later.')
+            self.refresh()
+        BsmContext.current.site_json(path, got, auth=True)
+        self._refresh_if_alive()
+
+    def rows(self) -> list:
+        ctx = BsmContext.current
+        if not ctx.link_token():
+            return [self.row_space(30), self.row_info(tr('Link your BSM account to see player cards.'), scale=0.85),
+                    self.row_button('linkcard', tr('Link account'), lambda btn: open_link_window(ctx, btn),
+                                    color=COLOR_BTN_GO)]
+        rows: list = []
+        if self._note:
+            rows += [self.row_space(20), self.row_info(self._note, color=COLOR_ROW_DIM, scale=0.8)]
+        for i, (name, code, sub) in enumerate(self._found or ()):
+            if self._card is None and not self._note:
+                rows.append(self.row_line('found%d' % i, name, sub, [(tr('Card'), lambda c=code: self._show(c), 'go')]))
+        if self._card is not None:
+            rows += self._rows_card(self._card)
+        rows += [self.row_space(8), self.row_button('find', tr('Find a player'), self._find, color=COLOR_BTN_SECOND)]
+        if self._found is not None:
+            rows.append(self.row_button('mine', tr('My card'), self._mine, color=COLOR_BTN_SECOND))
+        return rows
+
+    def _rows_card(self, card: dict) -> list:
+        rows: list = []
+
+        def head(y: float) -> None:
+            for text, up, scale, color in ((card['name'], 46, 1.25, bui.app.ui_v1.title_color),
+                                           (' \u00b7 '.join([card['code']] + card['facts']), 15, 0.72, COLOR_ROW_TEXT)):
+                bui.textwidget(parent=self._subcontainer, position=(self._sub_width * 0.5, y + up), size=(0, 0),
+                               h_align='center', v_align='center', text=text, scale=scale, color=color,
+                               maxwidth=self._sub_width * 0.9)
+        rows.append((70.0, head))
+        for mode, elo, place in card['ratings']:
+            rows.append(self._line(mode, '', 'ELO %d   #%d' % (elo, place) if place else 'ELO %d' % elo,
+                                   COLOR_ROW_ON if place else COLOR_ROW_TEXT))
+        if card['matches']:
+            rows.append(self.row_heading(tr('Last matches')))
+        for title, sub, result in card['matches']:
+            word, color = _RESULT.get(result, ('', COLOR_ROW_DIM))
+            rows.append(self._line(title, sub, tr(word) if word else '', color))
+        return rows
+
+    def _line(self, title: str, sub: str, right: str, color: tuple):
+        """A line only to read, larger than the lines of the lists."""
+        height = 66.0 if sub else 42.0
+
+        def build(y: float) -> None:
+            top = y + height - 21
+            for text, x, v, scale, col, align, room in (
+                    (title, 28, top, 1.0, COLOR_ROW_TEXT, 'left', 0.55), (sub, 28, top - 26, 0.74, COLOR_ROW_SUB, 'left', 0.9),
+                    (right, self._sub_width - 28, top, 0.95, color, 'right', 0.35)):
+                if text:
+                    bui.textwidget(parent=self._subcontainer, position=(x, v), size=(0, 0), h_align=align, v_align='center',
+                                   text=text, scale=scale, color=col, maxwidth=self._sub_width * room)
+        return height, build
+
+    def _show(self, code: str) -> None:
+        self._ask_site('%s?code=%s&full=1' % (PLAYER_PATH, urllib.parse.quote(code, safe='')))
+
+    def _mine(self) -> None:
+        self._found = None
+        self._ask_site(PROFILE_PATH)
+
+    def _find(self, btn: bui.Widget) -> None:
+        def go(text: str) -> None:
+            if not text:
+                return
+            if len(text) < 2:
+                say(tr('Type at least 2 letters.'), 'warn')
+                return
+            self._words = text
+            self._ask_site('%s?q=%s' % (SEARCH_PATH, urllib.parse.quote(text, safe='')), search=True)
+        TextPromptWindow(tr('Find a player'), tr('A name in the game or a BSM ID, for example AB#1234.'), go,
+                         initial=self._words, max_chars=40, ok_text=tr('Find'), origin=btn)
+
+
+STRINGS.update({
+    'Player card': ('Карточка игрока', 'Oyuncu kartı', 'بطاقة اللاعب', 'Ficha de jugador'),
+    'Your ratings, places and last matches': ('Ваши рейтинги, места и последние матчи',
+                                             'Puanların, sıraların ve son maçların',
+                                             'تقييماتك ومراكزك وآخر مبارياتك', 'Tus puntuaciones, puestos y últimos partidos'),
+    'Loading...': ('Загрузка...', 'Yükleniyor...', 'جارٍ التحميل...', 'Cargando...'),
+    'No connection to the BSM site. Try again later.': (
+        'Нет связи с сайтом BSM. Попробуйте позже.', 'BSM sitesine bağlanılamadı. Sonra tekrar deneyin.',
+        'لا اتصال بموقع BSM. حاول لاحقًا.', 'Sin conexión con el sitio de BSM. Inténtalo más tarde.'),
+    'Nobody was found.': ('Никто не найден.', 'Kimse bulunamadı.', 'لم يُعثر على أحد.', 'No se encontró a nadie.'),
+    'Link your BSM account to see player cards.': (
+        'Привяжите аккаунт BSM, чтобы видеть карточки игроков.', 'Oyuncu kartlarını görmek için BSM hesabını bağla.',
+        'اربط حساب BSM لرؤية بطاقات اللاعبين.', 'Vincula tu cuenta BSM para ver las fichas.'),
+    'Card': ('Карточка', 'Kart', 'البطاقة', 'Ficha'),
+    'My card': ('Моя карточка', 'Benim kartım', 'بطاقتي', 'Mi ficha'),
+    'Find a player': ('Найти игрока', 'Oyuncu bul', 'ابحث عن لاعب', 'Buscar jugador'),
+    'Find': ('Найти', 'Bul', 'بحث', 'Buscar'),
+    'Type at least 2 letters.': ('Введите хотя бы 2 буквы.', 'En az 2 harf yazın.', 'اكتب حرفين على الأقل.',
+                                 'Escribe al menos 2 letras.'),
+    'A name in the game or a BSM ID, for example AB#1234.': (
+        'Имя в игре или BSM ID, например AB#1234.', 'Oyundaki ad veya BSM ID, örneğin AB#1234.',
+        'الاسم في اللعبة أو BSM ID، مثل AB#1234.', 'Un nombre del juego o un BSM ID, por ejemplo AB#1234.'),
+    'Last matches': ('Последние матчи', 'Son maçlar', 'آخر المباريات', 'Últimos partidos'),
+    'Won': ('Победа', 'Galibiyet', 'فوز', 'Victoria'),
+    'Lost': ('Поражение', 'Mağlubiyet', 'خسارة', 'Derrota'),
+    'Draw': ('Ничья', 'Beraberlik', 'تعادل', 'Empate'),
+    'Tier %s': ('Тир %s', 'Kademe %s', 'الفئة %s', 'Nivel %s'),
+    'goals: %d': ('голы: %d', 'gol: %d', 'أهداف: %d', 'goles: %d'),
+    'assists: %d': ('ассисты: %d', 'asist: %d', 'تمريرات حاسمة: %d', 'asistencias: %d'),
+    'plays now: %s': ('играет: %s', 'oynuyor: %s', 'يلعب الآن: %s', 'juega ahora: %s'),
+    'Volleyball': ('Волейбол', 'Voleybol', 'الكرة الطائرة', 'Voleibol'),
+    'Basketball': ('Баскетбол', 'Basketbol', 'كرة السلة', 'Baloncesto'),
+})
+
+
+# ==================================================================================================
 # plugins/resources/engine.py: BSM Resources: the pack list of this device, applying and restoring (game side).
 # ==================================================================================================
 RESOURCES_ID = 'bsm_resources'
-RESOURCES_VERSION = '1.1.0'
+RESOURCES_VERSION = '1.2.0'
 
 CATALOG_MAX_AGE = 24 * 3600.0       # background refresh of the pack list at most once a day
 
@@ -3635,6 +4004,9 @@ class ResourceEngine:
 
     def __init__(self, ctx: BsmContext):
         self.ctx = ctx
+        self.smooth = SmoothGame(os.path.join(ctx.dir, 'smooth.json'))
+        self.touch = TouchLayouts(os.path.join(ctx.dir, 'touch.json'))
+        self._touch_timer: Any = None
         data_dir = os.path.abspath(babase.app.env.data_directory)
         self.packages: PackageAssets | None = None
         if uses_asset_packages():       # BombSquad 1.8+: the game's files are not touched
@@ -3755,6 +4127,32 @@ class ResourceEngine:
                 if reload_media is not None:
                     reload_media()
         run_bg(work, finished)
+
+    # ---- own touch buttons for each kind of room
+    @staticmethod
+    def has_touch() -> bool:
+        try:
+            return bs.getinputdevice('TouchScreen', '#1', doraise=False) is not None
+        except Exception:
+            return False
+
+    def touch_start(self) -> None:
+        """Look once a second which room this is; without the tick there is no timer at all."""
+        self._touch_timer = babase.AppTimer(1.0, self._touch_look, repeat=True) if self.touch.on else None
+        self._touch_look()          # also puts the usual buttons back after a game that was closed in a match
+
+    def _touch_look(self) -> None:
+        kind = None
+        info = host_info() if self.touch.on else None
+        if info is not None and str(info.address or '') in bsm_hosts():
+            kind = room_kind(int(info.port or 0))
+        if self.touch.enter(kind, babase.app.config):
+            babase.app.config.apply_and_commit()
+
+    def set_touch(self, value: bool) -> None:
+        if self.touch.set_on(value, babase.app.config):
+            babase.app.config.apply_and_commit()
+        self.touch_start()
 
     def hook_connect(self) -> None:
         """BombSquad 1.8: the names a server sends are looked up as they arrive, so the packs switch before the
@@ -4308,7 +4706,49 @@ class ResourcesWindow(BsmWindow):
             rows.append(self.row_info(tr('Every pack is signed by BSM and checked before anything is written. '
                                          'The game\'s own files are kept and can be put back at any time.'),
                                       color=COLOR_ROW_DIM, scale=0.62))
-        return rows + self.rows_about(ctx)
+        return rows + ([] if ctx.passive else self._rows_smooth() + self._rows_touch() + self._rows_player()) \
+            + self.rows_about(ctx)
+
+    def _rows_smooth(self) -> list:
+        cfg = bui.app.config
+        smooth = resource_engine().smooth
+
+        def set_smooth(on: bool) -> None:
+            if not on:
+                smooth.turn_off(cfg)
+            elif not smooth.turn_on(cfg, cfg.builtin_keys()):
+                say(tr('The old settings could not be saved, so nothing was changed.'), 'error')
+            cfg.apply_and_commit()
+            bui.apptimer(0.01, bui.WeakCallStrict(self._refresh_if_alive))
+
+        def set_fps(on: bool) -> None:
+            cfg['Show FPS'] = on
+            cfg.apply_and_commit()
+        return [self.row_heading(tr('Speed')),
+                self.row_check('smooth', tr('Smoother game (weak phones)'), smooth.is_on(cfg), lambda v: set_smooth(bool(v))),
+                self.row_info(tr('Lowers the game\'s own graphics settings. Untick it and they are back as they were.'),
+                              color=COLOR_ROW_DIM, scale=0.62),
+                self.row_check('showfps', tr('Show FPS'), bool(cfg.resolve('Show FPS')), lambda v: set_fps(bool(v)))]
+
+    def _rows_touch(self) -> list:
+        eng = resource_engine()
+        if not eng.has_touch():
+            return []
+
+        def stock_window(btn: bui.Widget) -> None:
+            from bauiv1lib.settings.touchscreen import TouchscreenSettingsWindow
+            self.open_page(lambda: TouchscreenSettingsWindow(origin_widget=btn))
+        return [self.row_space(8), self.row_heading(tr('Touch buttons')),
+                self.row_check('touch', tr('Own buttons for each game'), eng.touch.on, lambda v: eng.set_touch(bool(v))),
+                self.row_info(tr('Football, volleyball with basketball, and the City each remember the size and place of '
+                                 'your buttons. Set them while you play there.'), color=COLOR_ROW_DIM, scale=0.62),
+                self.row_button('touchset', tr('Size and place of the buttons'), stock_window, width=360.0,
+                                color=COLOR_BTN_SECOND)]
+
+    def _rows_player(self) -> list:
+        return [self.row_space(8), self.row_line(
+            'card', tr('Player card'), tr('Your ratings, places and last matches'),
+            [(tr('Open'), lambda: self.open_page(lambda: PlayerCardWindow(transition='in_right')), 'second')])]
 
     def _row_status(self):
         eng = resource_engine()
@@ -4443,6 +4883,29 @@ class ResourcesWindow(BsmWindow):
 
 
 STRINGS.update({
+    'Open': ('Открыть', 'Aç', 'فتح', 'Abrir'),
+    'Touch buttons': ('Кнопки на экране', 'Dokunmatik düğmeler', 'أزرار اللمس', 'Botones táctiles'),
+    'Own buttons for each game': ('Свои кнопки для каждой игры', 'Her oyun için ayrı düğmeler',
+                                  'أزرار خاصة بكل لعبة', 'Botones propios para cada juego'),
+    'Football, volleyball with basketball, and the City each remember the size and place of your buttons. Set them while you play there.': (
+        'Футбол, волейбол с баскетболом и Город запоминают размер и место ваших кнопок. Настраивайте их прямо во время игры там.',
+        'Futbol, voleybol ile basketbol ve Şehir, düğmelerinin boyutunu ve yerini ayrı ayrı hatırlar. Orada oynarken ayarla.',
+        'كرة القدم، والطائرة مع السلة، والمدينة: كل منها يتذكر حجم أزرارك ومكانها. اضبطها أثناء اللعب هناك.',
+        'Fútbol, voleibol con baloncesto y la Ciudad recuerdan cada uno el tamaño y el lugar de tus botones. Ajústalos mientras juegas allí.'),
+    'Size and place of the buttons': ('Размер и место кнопок', 'Düğmelerin boyutu ve yeri', 'حجم الأزرار ومكانها',
+                                      'Tamaño y lugar de los botones'),
+    'Speed': ('Скорость', 'Hız', 'السرعة', 'Velocidad'),
+    'Smoother game (weak phones)': ('Плавнее игра (слабые телефоны)', 'Daha akıcı oyun (zayıf telefonlar)',
+                                    'لعبة أكثر سلاسة (الهواتف الضعيفة)', 'Juego más fluido (móviles modestos)'),
+    'Lowers the game\'s own graphics settings. Untick it and they are back as they were.': (
+        'Снижает настройки графики самой игры. Снимите галочку, и всё станет как было.',
+        'Oyunun kendi grafik ayarlarını düşürür. İşareti kaldırınca eski haline döner.',
+        'يخفّض إعدادات الرسوم في اللعبة نفسها. أزل العلامة لتعود كما كانت.',
+        'Baja los ajustes gráficos del propio juego. Desmárcalo y vuelven a como estaban.'),
+    'Show FPS': ('Показывать FPS', 'FPS göster', 'إظهار FPS', 'Mostrar FPS'),
+    'The old settings could not be saved, so nothing was changed.': (
+        'Не удалось сохранить старые настройки, ничего не изменено.', 'Eski ayarlar kaydedilemedi, hiçbir şey değişmedi.',
+        'تعذّر حفظ الإعدادات القديمة، لم يتغير شيء.', 'No se pudieron guardar los ajustes antiguos; no se cambió nada.'),
     'BSM Resources': ('BSM Resources', 'BSM Resources', 'BSM Resources', 'BSM Resources'),
     'Installed, not on servers yet': ('Установлено, на серверах ещё нет', 'Kurulu, sunucularda henüz yok',
                                       'مثبّت، ليس على السيرفرات بعد', 'Instalado, aún no en los servidores'),
@@ -4514,6 +4977,7 @@ class BsmResources(babase.Plugin):
         babase.apptimer(3.0, engine.start)
         if not ctx.passive:
             engine.hook_connect()
+            engine.touch_start()
             offer_link(ctx)
             offer_family(ctx)
             babase.apptimer(47.0, lambda: check_for_update(ctx))

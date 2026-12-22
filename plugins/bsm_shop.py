@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_shop 1.1.0 
+# bsm-plugin: bsm_shop 1.2.0 
 """BSM Shop: BSM items (zone styles and colours, skins, effects) for BSM euros, the daily reward, and TRY
 (5 minutes on the BSM Try server, nothing is charged).
 
@@ -79,7 +79,7 @@ BSM_EXTRA_MODES = ('volleyball', 'basketball')
 # The server's own lines meant for plugins only ("BSM: " + U+2063 + "BSM..."): never shown to the player.
 PLUGIN_LINE_PREFIX = 'BSM: \u2063BSM'
 
-# The six plugins of the family (id -> display name).
+# The seven plugins of the family (id -> display name).
 BSM_FAMILY = {
     'bsm_switcher': 'BSM Switcher',
     'bsm_resources': 'BSM Resources',
@@ -87,6 +87,7 @@ BSM_FAMILY = {
     'bsm_chat': 'BSM Chat',
     'bsm_servers': 'BSM Servers',
     'bsm_replays': 'BSM Replays',
+    'bsm_plugins': 'BSM Plugins',
 }
 
 # Windows restart helper (run hidden by common.game.restart_game): waits until the game process has exited,
@@ -976,6 +977,7 @@ FAMILY_ABOUT = {
     'bsm_replays': 'Replays: seek, speed, pause, free camera',
     'bsm_switcher': 'Several accounts, switch with one tap',
     'bsm_shop': 'BSM items and the daily reward',
+    'bsm_plugins': 'A larger, clearer plugin list: ticks, settings and links',
 }
 
 
@@ -1153,6 +1155,20 @@ def in_main_menu() -> bool:
     try:
         from bascenev1lib.mainmenu import MainMenuSession
         return host_info() is None and isinstance(bs.get_foreground_host_session(), MainMenuSession)
+    except Exception:
+        return False
+
+
+def calm_moment() -> bool:
+    """True in the main menu or in this device's own lobby (choosing characters): never in a match, a replay or on a
+    server."""
+    try:
+        from bascenev1lib.activity.multiteamjoin import MultiTeamJoinActivity
+        from bascenev1lib.mainmenu import MainMenuSession
+        if host_info() is not None:
+            return False
+        return isinstance(bs.get_foreground_host_session(), MainMenuSession) or \
+            isinstance(bs.get_foreground_host_activity(), (bs.JoinActivity, MultiTeamJoinActivity))
     except Exception:
         return False
 
@@ -2410,6 +2426,11 @@ STRINGS.update({
     'Several accounts, switch with one tap': (
         'Несколько аккаунтов, смена одним нажатием', 'Birden çok hesap, tek dokunuşla geçiş',
         'عدة حسابات والتبديل بضغطة واحدة', 'Varias cuentas, cambia con un toque'),
+    'A larger, clearer plugin list: ticks, settings and links': (
+        'Крупный и понятный список плагинов: галочки, настройки и ссылки',
+        'Daha büyük ve anlaşılır eklenti listesi: işaretler, ayarlar ve bağlantılar',
+        'قائمة إضافات أكبر وأوضح: علامات وإعدادات وروابط',
+        'Una lista de plugins más grande y clara: casillas, ajustes y enlaces'),
     'BSM items and the daily reward': (
         'Предметы BSM и ежедневная награда', 'BSM eşyaları ve günlük ödül', 'عناصر BSM والمكافأة اليومية',
         'Objetos BSM y la recompensa diaria'),
@@ -2878,7 +2899,7 @@ STRINGS.update({
 # plugins/shop/engine.py: BSM Shop engine: catalog + balance from the site, buy / equip in the game, daily reward, TRY, store button.
 # ==================================================================================================
 SHOP_ID = 'bsm_shop'
-SHOP_VERSION = '1.1.0'
+SHOP_VERSION = '1.2.0'
 BUY_RETRY = (1.5, 3.0, 6.0)       # seconds before asking about the same order again
 
 

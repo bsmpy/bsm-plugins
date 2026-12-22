@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_chat 1.1.0 
+# bsm-plugin: bsm_chat 1.2.0 
 """BSM Chat: the game's own chat window with the time of each line, reply, copy, translate on tap, quick phrases,
 Up / Down for your last lines, private messages and bs.bsm.best messages and notifications.
 
@@ -78,7 +78,7 @@ BSM_EXTRA_MODES = ('volleyball', 'basketball')
 # The server's own lines meant for plugins only ("BSM: " + U+2063 + "BSM..."): never shown to the player.
 PLUGIN_LINE_PREFIX = 'BSM: \u2063BSM'
 
-# The six plugins of the family (id -> display name).
+# The seven plugins of the family (id -> display name).
 BSM_FAMILY = {
     'bsm_switcher': 'BSM Switcher',
     'bsm_resources': 'BSM Resources',
@@ -86,6 +86,7 @@ BSM_FAMILY = {
     'bsm_chat': 'BSM Chat',
     'bsm_servers': 'BSM Servers',
     'bsm_replays': 'BSM Replays',
+    'bsm_plugins': 'BSM Plugins',
 }
 
 # Windows restart helper (run hidden by common.game.restart_game): waits until the game process has exited,
@@ -975,6 +976,7 @@ FAMILY_ABOUT = {
     'bsm_replays': 'Replays: seek, speed, pause, free camera',
     'bsm_switcher': 'Several accounts, switch with one tap',
     'bsm_shop': 'BSM items and the daily reward',
+    'bsm_plugins': 'A larger, clearer plugin list: ticks, settings and links',
 }
 
 
@@ -1152,6 +1154,20 @@ def in_main_menu() -> bool:
     try:
         from bascenev1lib.mainmenu import MainMenuSession
         return host_info() is None and isinstance(bs.get_foreground_host_session(), MainMenuSession)
+    except Exception:
+        return False
+
+
+def calm_moment() -> bool:
+    """True in the main menu or in this device's own lobby (choosing characters): never in a match, a replay or on a
+    server."""
+    try:
+        from bascenev1lib.activity.multiteamjoin import MultiTeamJoinActivity
+        from bascenev1lib.mainmenu import MainMenuSession
+        if host_info() is not None:
+            return False
+        return isinstance(bs.get_foreground_host_session(), MainMenuSession) or \
+            isinstance(bs.get_foreground_host_activity(), (bs.JoinActivity, MultiTeamJoinActivity))
     except Exception:
         return False
 
@@ -2409,6 +2425,11 @@ STRINGS.update({
     'Several accounts, switch with one tap': (
         'Несколько аккаунтов, смена одним нажатием', 'Birden çok hesap, tek dokunuşla geçiş',
         'عدة حسابات والتبديل بضغطة واحدة', 'Varias cuentas, cambia con un toque'),
+    'A larger, clearer plugin list: ticks, settings and links': (
+        'Крупный и понятный список плагинов: галочки, настройки и ссылки',
+        'Daha büyük ve anlaşılır eklenti listesi: işaretler, ayarlar ve bağlantılar',
+        'قائمة إضافات أكبر وأوضح: علامات وإعدادات وروابط',
+        'Una lista de plugins más grande y clara: casillas, ajustes y enlaces'),
     'BSM items and the daily reward': (
         'Предметы BSM и ежедневная награда', 'BSM eşyaları ve günlük ödül', 'عناصر BSM والمكافأة اليومية',
         'Objetos BSM y la recompensa diaria'),
@@ -2857,6 +2878,10 @@ PREF_DEFAULTS = {
     'log_days': 30,
     'screen': 'game',       # chat on the screen: 'game' (stock, bottom) | 'top' (top right) | 'off'
     'notices': True,        # screen line for new BSM messages / notifications
+    'al_friend': True,      # alert lines in the main menu and lobby (alerts.py)
+    'al_rcf': True,
+    'al_place': False,
+    'al_daily': False,
     'tr_lang': 'game',
     'google': True,         # translate through Google when the BSM site has no translation yet
     'muted': [],
@@ -3114,6 +3139,109 @@ def ago(t, now: float | None = None) -> tuple:
     if s < 86400:
         return '%d h ago', s // 3600
     return '%d days ago', s // 86400
+
+
+# ==================================================================================================
+# plugins/chat/alerts.py: BSM Chat: which alert line to show, and when. Pure Python: no game imports.
+# ==================================================================================================
+ALERT_GAP = 300.0
+ALERT_AGAIN = 1800.0            # the same friend or room is not named again for half an hour
+RCF_BEFORE = 1800.0
+ALERT_KINDS = ('rcf', 'friend', 'place', 'daily')          # the most urgent first
+
+
+def alert_rooms(doc) -> dict:
+    """/api/plugin/servers/ -> {'host:port': (title, free places)}; rooms without numbers are left out."""
+    out = {}
+    for s in (doc.get('servers') or []) if isinstance(doc, dict) else []:
+        try:
+            used = s.get('on_pitch') if s.get('on_pitch') is not None else s['online']
+            if str(s.get('status') or 'online') == 'online' and int(s['slots']) > 0:
+                out[str(s['address'])] = (str(s.get('title') or s['address'])[:60], int(s['slots']) - int(used))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
+def alert_matches(doc) -> list:
+    """/api/plugin/reminders/ -> [(title, starts_at)]."""
+    out = []
+    for e in (doc.get('items') or []) if isinstance(doc, dict) and doc.get('ok', True) else []:
+        try:
+            out.append((str(e.get('title') or 'Match')[:60], float(e['starts_at'])))
+        except (KeyError, TypeError, ValueError, AttributeError):
+            continue
+    return out
+
+
+class Alerts:
+    def __init__(self, path: str):
+        self.path = path
+        doc = read_json(path, {})
+        doc = doc if isinstance(doc, dict) else {}
+        said = doc.get('said')
+        self.said = {str(k): float(v) for k, v in said.items() if isinstance(v, (int, float))} \
+            if isinstance(said, dict) else {}
+        self.playing: dict | None = None        # friend -> server, at the last look
+        self.rooms: dict | None = None          # marked room -> (title, free places), at the last look
+        self.matches: list = []
+        self.daily = False
+        self._fresh: dict = {}                  # (kind, key): came up since the first look and is still true
+
+    def forget(self) -> None:
+        """Another account: what was seen belongs to the old one."""
+        self.playing, self.matches, self.daily = None, [], False
+        self._fresh = {k: v for k, v in self._fresh.items() if k[0] == 'place'}
+
+    def see_friends(self, friends: list) -> None:
+        now_on = {f['name']: f['server'] for f in friends if f.get('server')}
+        if self.playing is not None:
+            for name in now_on:
+                if name not in self.playing:
+                    self._fresh['friend', name] = True
+        self.playing = now_on
+
+    def see_rooms(self, rooms: dict, marked) -> None:
+        now = {a: r for a, r in rooms.items() if a in set(marked)}
+        for a, (_title, free) in now.items():
+            if self.rooms and a in self.rooms and self.rooms[a][1] <= 0 < free:
+                self._fresh['place', a] = True
+        self.rooms = now
+
+    def _choices(self, kind: str, now: float) -> list:
+        """[(key to remember, text, values for the text, how long it is not repeated)]"""
+        if kind == 'rcf':
+            return [('rcf:%s:%d' % m, '%s starts in %d min.', (m[0], max(1, int((m[1] - now) // 60))), RCF_BEFORE * 2)
+                    for m in sorted(self.matches, key=lambda m: m[1]) if 0 < m[1] - now <= RCF_BEFORE]
+        if kind == 'friend':
+            on = self.playing or {}
+            return [('friend:' + n, '%s is playing on %s.', (n, on[n]), ALERT_AGAIN)
+                    for k, n in self._fresh if k == 'friend' and n in on]
+        if kind == 'place':
+            rooms = self.rooms or {}
+            return [('place:' + a, 'A place is free on %s.', (rooms[a][0],), ALERT_AGAIN)
+                    for k, a in self._fresh if k == 'place' and a in rooms and rooms[a][1] > 0]
+        return [('daily:' + time.strftime('%Y-%m-%d', time.localtime(now)), 'Your daily BSM reward is ready.', (), 86400.0)] \
+            if self.daily else []
+
+    def take(self, kinds, now: float | None = None) -> tuple | None:
+        """The one line to show now -> (text, values), or None. It counts as said."""
+        now = time.time() if now is None else now
+        last = self.said.get('last', 0.0)
+        if last <= now < last + ALERT_GAP:
+            return None
+        for kind in ALERT_KINDS:
+            if kind not in kinds:
+                continue
+            for key, text, values, again in self._choices(kind, now):
+                if 0 <= now - self.said.get(key, -1e12) < again:
+                    continue
+                self.said = {k: v for k, v in self.said.items() if 0 <= now - v < 86400.0}
+                self.said[key] = self.said['last'] = now
+                self._fresh.pop((kind, key.partition(':')[2]), None)
+                write_json(self.path, {'said': self.said})
+                return text, values
+        return None
 
 
 # ==================================================================================================
@@ -4461,12 +4589,14 @@ STRINGS.update({
 # plugins/chat/engine.py: BSM Chat engine: watches the chat, keeps times / log / people, private messages, site messages and
 # ==================================================================================================
 CHAT_ID = 'bsm_chat'
-CHAT_VERSION = '1.1.0'
+CHAT_VERSION = '1.2.0'
 MESSAGES_API_PATH = '/api/plugin/messages/'        # live: GET threads; ?with=<id>; POST {with, text}
 FRIENDS_API_PATH = '/api/plugin/friends-live/?all=1'     # live: friends and where they play
 NOTIF_API_PATH = '/api/plugin/notifications/'      # live: GET list; POST {ids} = mark read
 TRANSLATE_API_PATH = '/api/plugin/translate/'      # new (SITE_API.md section 6): POST {text, to}
 SITE_POLL = 90.0
+ALERT_REMINDERS_PATH = '/api/plugin/reminders/'
+ALERT_DAILY_PATH = '/api/plugin/daily/'
 
 
 class ChatEngine:
@@ -4503,6 +4633,9 @@ class ChatEngine:
         self._timer: Any = None
         self._site_timer: Any = None
         self._people_t = 0.0
+        self.alerts = Alerts(os.path.join(ctx.dir, 'alerts.json'))
+        self._alert_timer: Any = None
+        self._alert_asked: dict = {}        # kind -> when the site was asked
         self.open_settings: Callable[[str], Any] | None = None     # set by the plugin class
 
     # ------------------------------------------------------------------ start
@@ -4514,6 +4647,7 @@ class ChatEngine:
         self._timer = bui.AppTimer(0.5, self._tick, repeat=True)
         self._site_timer = bui.AppTimer(SITE_POLL, self.poll_site, repeat=True)
         babase.apptimer(12.0, self.poll_site)
+        self._alert_timer = bui.AppTimer(10.0, self._alerts_tick, repeat=True)
         babase.apptimer(30.0, lambda: self.log.prune(int(self.prefs.get('log_days'))))
         self.apply_screen_mode()
 
@@ -4741,6 +4875,7 @@ class ChatEngine:
                 self.ctx.links.set_token(key, None)
                 self.link_lost = True
                 self.site_threads = self.friends = self.notifs = None
+                self.alerts.forget()
                 self.site_unread = self.notif_unread = 0
                 self.revision += 1
             done(res)
@@ -4752,6 +4887,8 @@ class ChatEngine:
 
     def _link_changed(self) -> None:
         self.revision += 1
+        self.alerts.forget()
+        self._alert_asked.clear()
         if self.linked() and not link_busy():
             self.link_lost = False
             self.poll_site()
@@ -4888,6 +5025,59 @@ class ChatEngine:
             done()
         self.translate(said(body), got)
 
+    # ------------------------------------------------------------------ alerts in the main menu and lobby
+    def alert_kinds(self) -> list:
+        """The ticked kinds, without what BSM Servers or BSM Shop already says on this device."""
+        kinds = [k for k in ALERT_KINDS if self.prefs.get('al_' + k)]
+        others = registry().get('plugins', {})
+        if 'bsm_servers' in others:
+            servers = read_json(os.path.join(os.path.dirname(self.ctx.dir), 'servers', 'prefs.json'), {})
+            if not isinstance(servers, dict) or servers.get('reminders', True):
+                kinds = [k for k in kinds if k != 'rcf']
+        if 'bsm_shop' in others:
+            kinds = [k for k in kinds if k != 'daily']
+        return kinds
+
+    def _alerts_tick(self) -> None:
+        if self.ctx.passive or not calm_moment():
+            return
+        kinds = self.alert_kinds()
+        if not self.linked():
+            kinds = [k for k in kinds if k == 'place']          # the room list is public, the rest needs the link
+        now = babase.apptime()
+        for kind, wait in (('friend', 60.0), ('place', 60.0), ('rcf', 900.0), ('daily', 900.0)):
+            if kind in kinds and now - self._alert_asked.get(kind, -1e9) >= wait:
+                self._alert_asked[kind] = now
+                self._alert_ask(kind)
+        line = self.alerts.take(kinds)
+        if line is not None:
+            say(tr(line[0]) % line[1])
+
+    def _alert_ask(self, kind: str) -> None:
+        al = self.alerts
+
+        def rooms(res: Any) -> None:
+            saved = bui.app.config.get('Saved Servers')         # Gather > Manual > Favorites, the game's own list
+            rows = [r for r in saved.values() if isinstance(r, dict)] if isinstance(saved, dict) else []
+            if isinstance(res, dict):
+                al.see_rooms(alert_rooms(res), ['%s:%s' % (r.get('addr'), r.get('port')) for r in rows])
+
+        def matches(res: Any) -> None:
+            if isinstance(res, dict):
+                al.matches = alert_matches(res)
+
+        def daily(res: Any) -> None:
+            if isinstance(res, dict) and res.get('ok') is not False:
+                al.daily = not res.get('claimed_today', True)
+        if kind == 'friend':
+            self.poll_friends()
+        elif kind == 'place':
+            self.ctx.site_json(SERVERS_API_PATH, rooms)
+        elif kind == 'rcf':
+            self._ask_site(ALERT_REMINDERS_PATH, matches)
+        else:
+            self._ask_site(ALERT_DAILY_PATH, daily)
+
     # ------------------------------------------------------------------ friends, ping, my names
     def poll_friends(self) -> None:
         if self.ctx.passive or not self.linked():
@@ -4903,6 +5093,8 @@ class ChatEngine:
             if new != self.friends or down != self.friends_down:
                 self.friends, self.friends_down = new, down
                 self.revision += 1
+            if not down:
+                self.alerts.see_friends(new)
         self._ask_site(FRIENDS_API_PATH, got)
 
     def thread_of(self, friend: dict) -> Any:
@@ -4967,6 +5159,13 @@ class ChatEngine:
 
 
 STRINGS.update({
+    '%s starts in %d min.': ('%s: начало через %d мин.', '%s %d dakika sonra başlıyor.', '%s يبدأ بعد %d دقيقة.',
+                             '%s empieza en %d min.'),
+    '%s is playing on %s.': ('%s играет на %s.', '%s şu sunucuda oynuyor: %s.', '%s يلعب على %s.', '%s está jugando en %s.'),
+    'A place is free on %s.': ('Есть свободное место: %s.', 'Boş yer var: %s.', 'يوجد مكان شاغر في %s.',
+                               'Hay un sitio libre en %s.'),
+    'Your daily BSM reward is ready.': ('Ежедневная награда BSM готова.', 'Günlük BSM ödülün hazır.',
+                                        'مكافأة BSM اليومية جاهزة.', 'Tu recompensa diaria de BSM está lista.'),
     'this device': ('это устройство', 'bu cihaz', 'هذا الجهاز', 'este dispositivo'),
     '%s is not in this room. Private messages work on BSM servers, inside one room.': (
         '%s нет в этой комнате. Личные сообщения работают на серверах BSM внутри одной комнаты.',
@@ -5092,6 +5291,14 @@ class ChatSettingsWindow(BsmWindow):
         rows.append(self.row_heading('bs.bsm.best'))
         rows.append(self.row_check('notices', tr('A screen line for new BSM messages and notifications'),
                                    p.get('notices'), lambda v: self._set('notices', bool(v))))
+        rows.append(self.row_heading(tr('Alerts in the main menu')))
+        for key, text in (('al_friend', 'A friend starts playing on a BSM server'),
+                          ('al_rcf', 'Your RCF match starts soon'),
+                          ('al_place', 'A place is free in a saved room'),
+                          ('al_daily', 'The daily reward is ready')):
+            rows.append(self.row_check(key, tr(text), p.get(key), lambda v, k=key: self._set(k, bool(v))))
+        rows.append(self.row_info(tr('One short line, at most every 5 minutes, never during a match. Saved rooms are the '
+                                     'ones in Gather > Manual > Favorites.'), color=COLOR_ROW_DIM, scale=0.6))
         if not eng.linked():
             rows.append(self.row_info(tr('Link your BSM account below to get your bs.bsm.best messages and '
                                          'notifications in the chat (Site tab).'),
@@ -5262,6 +5469,22 @@ class PeoplePage(BsmWindow):
 
 
 STRINGS.update({
+    'Alerts in the main menu': ('Подсказки в главном меню', 'Ana menüdeki bildirimler', 'تنبيهات في القائمة الرئيسية',
+                                'Avisos en el menú principal'),
+    'A friend starts playing on a BSM server': (
+        'Друг начал играть на сервере BSM', 'Bir arkadaş BSM sunucusunda oynamaya başladı', 'صديق بدأ اللعب على سيرفر BSM',
+        'Un amigo empieza a jugar en un servidor BSM'),
+    'Your RCF match starts soon': ('Скоро ваш матч RCF', 'RCF maçın yakında başlıyor', 'مباراتك في RCF تبدأ قريبًا',
+                                   'Tu partido de RCF empieza pronto'),
+    'A place is free in a saved room': ('Свободное место в сохранённой комнате', 'Kayıtlı bir odada boş yer var',
+                                        'مكان شاغر في غرفة محفوظة', 'Hay sitio en una sala guardada'),
+    'The daily reward is ready': ('Ежедневная награда готова', 'Günlük ödül hazır', 'المكافأة اليومية جاهزة',
+                                  'La recompensa diaria está lista'),
+    'One short line, at most every 5 minutes, never during a match. Saved rooms are the ones in Gather > Manual > Favorites.': (
+        'Одна короткая строка, не чаще раза в 5 минут, никогда во время матча. Сохранённые комнаты: Gather > Manual > Favorites.',
+        'Tek kısa satır, en fazla 5 dakikada bir, maç sırasında asla. Kayıtlı odalar: Gather > Manual > Favorites.',
+        'سطر قصير واحد كل 5 دقائق على الأكثر، وليس أثناء المباراة. الغرف المحفوظة: Gather > Manual > Favorites.',
+        'Una línea corta, como mucho cada 5 minutos, nunca durante un partido. Salas guardadas: Gather > Manual > Favorites.'),
     'Tabs on top: Room, Private, Site, Friends': (
         'Вкладки сверху: Комната, Личные, Сайт, Друзья', 'Üstteki sekmeler: Oda, Özel, Site, Arkadaşlar',
         'الألسنة بالأعلى: الغرفة، خاص، الموقع، الأصدقاء', 'Pestañas arriba: Sala, Privado, Sitio, Amigos'),
