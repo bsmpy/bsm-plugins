@@ -3,6 +3,26 @@
   "description": "Plugins for the BSM servers",
   "plugins_base_url": "https://github.com/bsmpy/bsm-plugins/{content_type}/{tag}/plugins",
   "plugins": {
+    "bsm_plugins": {
+      "description": "All BSM plugins in one list: install, update, turn on and off, and open their settings.",
+      "external_url": "https://bs.bsm.best",
+      "authors": [
+        {
+          "name": "BSM",
+          "email": "",
+          "discord": "discord.gg/Jhx2cQusMb",
+          "github": "bsmpy"
+        }
+      ],
+      "versions": {
+        "1.2.0": {
+          "api_version": 9,
+          "commit_sha": "edbfcab",
+          "released_on": "23-12-2026",
+          "md5sum": "a2eef13d349814c7f16d68eb6dd4ba17"
+        }
+      }
+    },
     "bsm_resources": {
       "description": "BSM look for the BSM servers: stadium, ball, grass, scoreboard, basketball and volleyball halls. Pick with ticks, restore any time.",
       "external_url": "https://bs.bsm.best",
@@ -15,6 +35,12 @@
         }
       ],
       "versions": {
+        "1.2.0": {
+          "api_version": 9,
+          "commit_sha": "edbfcab",
+          "released_on": "23-12-2026",
+          "md5sum": "26a4c3aa1ccd4713e57aefc0fb1c2d44"
+        },
         "1.1.0": {
           "api_version": 9,
           "commit_sha": "ddb6318",
@@ -47,6 +73,12 @@
         }
       ],
       "versions": {
+        "1.2.0": {
+          "api_version": 9,
+          "commit_sha": "edbfcab",
+          "released_on": "23-12-2026",
+          "md5sum": "404901d48e6a705c0e5e41ba515e2088"
+        },
         "1.1.0": {
           "api_version": 9,
           "commit_sha": "ddb6318",
@@ -73,6 +105,12 @@
         }
       ],
       "versions": {
+        "1.2.0": {
+          "api_version": 9,
+          "commit_sha": "edbfcab",
+          "released_on": "23-12-2026",
+          "md5sum": "f714c64259bccfd55bda1239909afb28"
+        },
         "1.1.0": {
           "api_version": 9,
           "commit_sha": "ddb6318",
@@ -99,6 +137,12 @@
         }
       ],
       "versions": {
+        "1.2.0": {
+          "api_version": 9,
+          "commit_sha": "edbfcab",
+          "released_on": "23-12-2026",
+          "md5sum": "70459cd963ec29d55746b3a43d3ea2eb"
+        },
         "1.1.0": {
           "api_version": 9,
           "commit_sha": "ddb6318",
@@ -131,6 +175,12 @@
         }
       ],
       "versions": {
+        "1.2.0": {
+          "api_version": 9,
+          "commit_sha": "edbfcab",
+          "released_on": "23-12-2026",
+          "md5sum": "fb961b1def8916ecf09c331a71654c6d"
+        },
         "1.1.0": {
           "api_version": 9,
           "commit_sha": "ddb6318",
@@ -157,6 +207,12 @@
         }
       ],
       "versions": {
+        "1.2.0": {
+          "api_version": 9,
+          "commit_sha": "edbfcab",
+          "released_on": "23-12-2026",
+          "md5sum": "d5e62d1c40de054f33827739acb92163"
+        },
         "1.1.0": {
           "api_version": 9,
           "commit_sha": "ddb6318",
