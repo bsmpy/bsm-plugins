@@ -1,7 +1,8 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_plugins 1.2.0 
+# bsm-plugin: bsm_plugins 1.3.0 
 """BSM Plugins: a larger and clearer plugin list in the place of the game's own one. A tick, the settings and the
-links (Discord, GitHub, ...) of every plugin, search, and what works only after a restart.
+links (Discord, GitHub, ...) of every plugin, search, what works only after a restart, and the updates
+of all plugins in one window.
 
 Settings > Advanced > Plugins. Plugin files are only read as text; a plugin that is off is never run.
 
@@ -25,6 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable
 
 import _babase
@@ -37,7 +39,7 @@ from bauiv1lib.confirm import ConfirmWindow
 # ==================================================================================================
 # common/meta.py: Constants shared by all BSM plugins. Pure Python: no game imports.
 # ==================================================================================================
-# The BSM site. Every network call of every BSM plugin goes to this origin only.
+# The BSM site. Every network call goes to this origin only (BSM Plugins also reads the community catalog on GitHub).
 SITE = 'https://bs.bsm.best'
 
 # Site's Ed25519 public key (32 bytes, hex): the same key the old "BSM Mod" trusted.
@@ -945,6 +947,11 @@ def install_release(data: bytes, release: dict, path: str) -> str:
     marker = ('# bsm-plugin: %s ' % release.get('id')).encode('ascii', 'replace')
     if marker not in data[:2000]:
         return 'another plugin'
+    return write_plugin(data, path)
+
+
+def write_plugin(data: bytes, path: str) -> str:
+    """Put a checked download in the place of a plugin file (the old one is kept as <path>.prev). 'ok' or the reason."""
     try:
         compile(data, os.path.basename(path), 'exec')      # syntax check only; nothing is executed
     except (SyntaxError, ValueError):
@@ -1832,8 +1839,9 @@ class BsmWindow(bui.MainWindow):
                 on_activate_call=self.main_window_back)
             bui.containerwidget(edit=self._root_widget, cancel_button=self._back_button)
 
+        self._title_text_x, self._title_text_y = self._width * 0.5, yoffs - (42 if small else 30)
         self._title_text = bui.textwidget(
-            parent=self._root_widget, position=(self._width * 0.5, yoffs - (42 if small else 30)),
+            parent=self._root_widget, position=(self._title_text_x, self._title_text_y),
             size=(0, 0), text=tr(self.TITLE), color=bui.app.ui_v1.title_color, maxwidth=340,
             h_align='center', v_align='center')
 
@@ -2727,10 +2735,142 @@ def pick(entries: list, show: str, words: str) -> list:
 
 
 # ==================================================================================================
+# plugins/manager/updates.py: Which installed plugins have a newer version. Pure Python: no game imports; a plugin file is read, never run.
+# ==================================================================================================
+RAW = 'https://raw.githubusercontent.com'
+CATALOG = '/bombsquad-community/plugin-manager/main/index.json'
+MAX_CATALOG = 4 * 1024 * 1024
+_PLACE = re.compile(r'https://github\.com(/[\w.-]+/[\w.-]+)/\{content_type\}/\{tag\}(/[\w./-]+)')
+_SOURCE = re.compile(r'([\w.-]+/[\w.-]+)(?:@([\w./-]+))?')
+
+
+def raw_path(template, tag, more: str = '') -> str | None:
+    """'https://github.com/a/b/{content_type}/{tag}/c' -> '/a/b/<tag>/c' on RAW; None for any other address."""
+    m = _PLACE.fullmatch(str(template or ''))
+    tag = str(tag or '')
+    path = '%s/%s%s%s' % (m.group(1), tag, m.group(2), more) if m else ''
+    return path if m and re.fullmatch(r'[\w./-]+', tag) and '..' not in path else None
+
+
+def load_catalog(get: Callable[[str], bytes], sources: list) -> dict:
+    """{plugin id: (versions, place)}; place(commit) -> path on RAW. Raises when the main catalog cannot be read; an extra
+    source that cannot be read is left out."""
+    out: dict = {}
+
+    def read(path: str) -> dict:
+        doc = json.loads(get(path).decode('utf-8'))
+        return doc if isinstance(doc, dict) else {}
+
+    def quiet(path: str) -> dict:
+        try:
+            return read(path)
+        except Exception:
+            return {}
+
+    index = read(CATALOG)
+    paths = [p for p in (raw_path(c, 'main') for c in index.get('categories') or ()) if p]
+    extra = []
+    for s in sources[:20]:
+        m = _SOURCE.fullmatch(str(s))
+        if m and '..' not in str(s):
+            extra.append('/%s/%s/category.json' % (m.group(1), m.group(2) or 'main'))
+    with ThreadPoolExecutor(6) as pool:
+        main, more = pool.map(read, paths), pool.map(quiet, extra)
+        docs = list(main) + list(more)
+    for doc in docs:
+        plugins = doc.get('plugins')
+        for pid, info in plugins.items() if isinstance(plugins, dict) else ():
+            versions = info.get('versions') if isinstance(info, dict) else None
+            if isinstance(versions, dict):
+                out.setdefault(pid, (versions, lambda sha, b=doc.get('plugins_base_url'), p=pid: raw_path(b, sha, '/%s.py' % p)))
+    if isinstance(index.get('versions'), dict):
+        out['plugin_manager'] = (index['versions'], lambda sha: raw_path(index.get('plugin_manager_url'), sha))
+    return out
+
+
+def newer(data: bytes, said: str, versions: dict, place: Callable, api: int, build: int) -> dict | None:
+    """What the catalog has for one installed file. None: cannot be told. {'have', 'new': None}: up to date.
+    {'have', 'new', 'url', 'md5', 'changed'}: an update; changed = the installed file is not one the catalog knows."""
+    def usable(info) -> bool:
+        return isinstance(info, dict) and info.get('api_version') == api and int(info.get('min_engine_build') or 0) <= build \
+            and bool(re.fullmatch(r'[0-9a-f]{32}', str(info.get('md5sum')))) and bool(place(info.get('commit_sha')))
+    order = sorted((v for v in versions if parse_version(v)), key=parse_version, reverse=True)
+    mine = {hashlib.md5(d, usedforsecurity=False).hexdigest() for d in (data, data.replace(b'\r\n', b'\n'))}     # Windows line ends
+    known = next((v for v in order if isinstance(versions[v], dict) and versions[v].get('md5sum') in mine), None)
+    have = known or said
+    if not have:
+        return None
+    best = next((v for v in order if usable(versions[v])), None)
+    if best is None or not version_newer(best, have):
+        return {'have': have, 'new': None}
+    return {'have': have, 'new': best, 'url': place(versions[best]['commit_sha']), 'md5': versions[best]['md5sum'],
+            'changed': known is None}
+
+
+def check_all(class_paths: list, folder: str, site_json: Callable, raw_get: Callable, sources: list, api: int,
+              build: int) -> dict:
+    """{'updates': [...], 'fine': [names], 'unknown': [names], 'failed': [names]} for the plugin files in the mods folder.
+    An update: {'id', 'name', 'path', 'have', 'new', 'changed', and 'release' (BSM) or 'url' + 'md5'}."""
+    files: dict = {}
+    for c in class_paths:
+        path = find_file(c, [folder])
+        if path:
+            files.setdefault(path, c)
+    try:
+        catalog = load_catalog(raw_get, sources)
+    except Exception:
+        catalog = None
+
+    def one(item: tuple) -> tuple:
+        path, c = item
+        pid = c.split('.')[0]
+        row = {'id': pid, 'name': pid, 'path': path}
+        try:
+            with open(path, 'rb') as f:
+                data = f.read(MAX_PLUGIN_BYTES + 1)
+            about = read_about(c, data.decode('utf-8', 'replace').lstrip('\ufeff'))
+            row['name'] = about['name']
+            if pid in BSM_FAMILY:
+                release = check_release(site_json('%s?id=%s' % (VERSION_API_PATH, pid)), pid, about['version'] or '0',
+                                        BSM_PUBKEY_HEX)
+                got = {'have': about['version'], 'new': release and release['version'], 'release': release, 'changed': False}
+            elif catalog is None:
+                return 'failed', row
+            elif pid not in catalog or os.path.basename(path) != pid + '.py':
+                return 'unknown', row
+            else:
+                got = newer(data, about['version'], *catalog[pid], api, build)
+        except Exception:
+            return 'failed', row
+        if got is None:
+            return 'unknown', row
+        return ('updates' if got['new'] else 'fine'), dict(row, **got)
+
+    with ThreadPoolExecutor(6) as pool:
+        rows = list(pool.map(one, files.items()))
+    out: dict = {'updates': sorted((r for k, r in rows if k == 'updates'), key=lambda r: r['name'].lower())}
+    for kind in ('fine', 'unknown', 'failed'):
+        out[kind] = sorted((r['name'] for k, r in rows if k == kind), key=str.lower)
+    return out
+
+
+def install(row: dict, site_get: Callable, raw_get: Callable) -> str:
+    """Download, check and put one update in place. 'ok' or the reason it was refused; the old file stays as .prev."""
+    if row.get('release'):
+        return install_release(site_get(row['release']['url'], MAX_PLUGIN_BYTES), row['release'], row['path'])
+    data = raw_get(row['url'])
+    if hashlib.md5(data, usedforsecurity=False).hexdigest() != row['md5']:
+        return 'md5 mismatch'
+    if b'ba_meta require api ' not in data:
+        return 'not a plugin file'
+    return write_plugin(data, row['path'])
+
+
+# ==================================================================================================
 # plugins/manager/engine.py: BSM Plugins engine: puts our plugin list in the place of the game's own one, and reads what each plugin is.
 # ==================================================================================================
 MANAGER_ID = 'bsm_plugins'
-MANAGER_VERSION = '1.2.0'
+MANAGER_VERSION = '1.3.0'
 
 
 class ManagerEngine:
@@ -2741,6 +2881,12 @@ class ManagerEngine:
         self.about: dict = {}
         self.show = 'all'           # the tab and the search stay as they were when the list is opened again
         self.words = ''
+        self.found: dict | None = None      # the last answer of check_all()
+        self.found_at = -1e9
+        self.checking = False
+        self.on_change: Callable[[], Any] = lambda: None       # the open updates window paints itself again
+        self._queue: list = []
+        self.steps: dict = {}               # path -> 'wait' | 'busy' | 'ok' | 'error'
 
     # ---- the plugins
     def specs(self) -> dict:
@@ -2758,8 +2904,8 @@ class ManagerEngine:
         babase.app.config.commit()
 
     def pending(self) -> bool:
-        """A tick was changed since the game started (the game loads plugins only at its start)."""
-        return any(bool(s.enabled) != bool(s.attempted_load) for s in self.specs().values())
+        """A tick or a plugin file was changed since the game started (the game loads plugins only at its start)."""
+        return 'ok' in self.steps.values() or any(bool(s.enabled) != bool(s.attempted_load) for s in self.specs().values())
 
     def read_all(self, done: Callable[[], Any] | None = None) -> None:
         """Read the plugin files in the background."""
@@ -2773,6 +2919,80 @@ class ManagerEngine:
                 if done is not None:
                     done()
         run_bg(lambda: look_up(paths, folders), got)
+
+    # ---- updates of all plugins
+    def _raw_get(self, path: str, most: int) -> bytes:
+        return http_get(RAW, path, most, context=self.ctx.ssl_context(), user_agent=self.ctx.user_agent())
+
+    def check_updates(self) -> None:
+        """Look for newer versions of every plugin in the mods folder; nothing is installed."""
+        if self.checking or self.installing():
+            return
+        self.checking = True
+        env, paths = babase.app.env, list(self.specs())
+        config = babase.app.config.get('Community Plugin Manager')
+        sources = config.get('Custom Sources') if isinstance(config, dict) else None
+        ssl, agent = self.ctx.ssl_context(), self.ctx.user_agent()
+
+        def work() -> dict:
+            return check_all(paths, env.python_directory_user,
+                             lambda path: http_json(site(), path, context=ssl, user_agent=agent),
+                             lambda path: self._raw_get(path, MAX_CATALOG),
+                             list(sources) if isinstance(sources, (list, tuple)) else [],
+                             env.api_version, env.engine_build_number)
+
+        def got(res: Any) -> None:
+            self.checking = False
+            self.found = res if isinstance(res, dict) else None
+            self.found_at = time.monotonic()
+            self.steps = {p: s for p, s in self.steps.items() if s == 'ok'}
+            self.on_change()
+        run_bg(work, got)
+
+    def stale(self) -> bool:
+        return time.monotonic() - self.found_at > 1800.0
+
+    def open_updates(self) -> list:
+        """The updates that are not installed yet."""
+        return [r for r in (self.found or {}).get('updates', ()) if self.steps.get(r['path']) != 'ok']
+
+    def update_of(self, class_path: str) -> dict | None:
+        """The newer version of this plugin, also while it is being installed and until the restart."""
+        pid = class_path.split('.')[0]
+        return next((r for r in (self.found or {}).get('updates', ()) if r['id'] == pid), None)
+
+    def installing(self) -> bool:
+        return any(s in ('wait', 'busy') for s in self.steps.values())
+
+    def install_updates(self, rows: list, finished: Callable[[bool], Any]) -> None:
+        """One after another. on_change() after every step; finished(all worked) when this call emptied the queue."""
+        rows = [r for r in rows if self.steps.get(r['path']) not in ('wait', 'busy', 'ok')]
+        running = self.installing()
+        self._queue = (self._queue if running else []) + rows
+        for r in rows:
+            self.steps[r['path']] = 'wait'
+        if running or not rows:
+            self.on_change()
+            return
+        failed = []
+
+        def step() -> None:
+            if not self._queue:
+                self.read_all(self.on_change)
+                self.on_change()
+                finished(not failed)
+                return
+            row = self._queue.pop(0)
+            self.steps[row['path']] = 'busy'
+            self.on_change()
+
+            def got(res: Any) -> None:
+                self.steps[row['path']] = 'ok' if res == 'ok' else 'error'
+                if res != 'ok':
+                    failed.append(row)
+                step()
+            run_bg(lambda: install(row, self.ctx.site_get, lambda path: self._raw_get(path, MAX_PLUGIN_BYTES)), got)
+        step()
 
     # ---- in the place of the game's window
     def take_over(self, window: type) -> None:
@@ -2804,6 +3024,10 @@ class ManagerEngine:
 # ==================================================================================================
 _ENGINE: list = [None]          # the one ManagerEngine of this game run (set by the plugin class)
 COLOR_FAILED = (0.9, 0.35, 0.35)
+ICONS = {'settings': 'settingsIcon', 'GitHub': 'githubLogo', 'Discord': 'discordLogo', 'YouTube': 'startButton'}      # of the game itself
+LINKS_ICON = 'logIcon'
+STEPS = {'wait': ('Waiting...', COLOR_ROW_DIM), 'busy': ('Downloading...', COLOR_ROW_TEXT),
+         'ok': ('Updated', COLOR_ROW_ON), 'error': ('Not installed', COLOR_FAILED)}
 SEARCH_FROM = 8                 # with fewer plugins a search is only in the way
 
 
@@ -2831,11 +3055,39 @@ class ManagerWindow(BsmWindow):
 
     def __init__(self, transition: str | None = 'in_right', origin_widget: bui.Widget | None = None):
         self._restart_button: Any = None
+        self._updates_button: Any = None
         super().__init__(transition=transition, origin_widget=origin_widget)
-        manager_engine().read_all(bui.WeakCallStrict(self._refresh_if_alive))
+        eng = manager_engine()
+        eng.on_change = bui.WeakCallStrict(self._refresh_if_alive)
+        eng.read_all(eng.on_change)
+        self._look_for_updates()
+
+    def _look_for_updates(self) -> None:
+        """Quietly, now and then: the lines with a newer version get their Update button."""
+        if manager_engine().stale():
+            manager_engine().check_updates()
 
     def _paint_link_button(self) -> None:
-        """The corner button of this window is Restart, and only after a tick was changed."""
+        """The corner: Restart (only after something was changed) and, left of it, the updates of all plugins."""
+        if not self._updates_button and type(self) is ManagerWindow:
+            small = self._back_button is None
+            width = 150 if small else 112
+            self._updates_button = btn = bui.buttonwidget(
+                parent=self._root_widget, id=self.wid('updatestop'), position=self._link_pos, size=(width, 40),
+                autoselect=True, label=tr('Updates'), text_scale=0.75, color=COLOR_BTN_SECOND,
+                textcolor=COLOR_BTN_SECOND_TEXT)
+            bui.buttonwidget(edit=btn, on_activate_call=lambda: self.open_page(
+                lambda: UpdatesWindow(transition='in_right')))
+            if not small:       # room for both buttons
+                bui.textwidget(edit=self._title_text, maxwidth=250,
+                               position=(self._title_text_x - 58, self._title_text_y))
+        if self._updates_button:
+            n = len(manager_engine().open_updates())
+            (x, y), width = self._link_pos, 150 if self._back_button is None else 112
+            x += -width - 6 if manager_engine().pending() else 120 - width
+            bui.buttonwidget(edit=self._updates_button, position=(x, y), label='%s (%d)' % (tr('Updates'), n) if n else tr('Updates'),
+                             color=COLOR_BTN_GO if n else COLOR_BTN_SECOND,
+                             textcolor=(1.0, 1.0, 1.0) if n else COLOR_BTN_SECOND_TEXT)
         want = manager_engine().pending()
         if want and not self._restart_button:
             self._restart_button = btn = bui.buttonwidget(
@@ -2871,6 +3123,9 @@ class ManagerWindow(BsmWindow):
 
     def _state(self, class_path: str) -> tuple:
         """(text or '', colour of the name)"""
+        step = manager_engine().steps.get((manager_engine().update_of(class_path) or {}).get('path'))
+        if step:
+            return tr('Updated, works after a restart' if step == 'ok' else STEPS[step][0]), STEPS[step][1]
         spec = manager_engine().specs()[class_path]
         if bool(spec.enabled) != bool(spec.attempted_load):
             return tr('On after a restart') if spec.enabled else tr('Off after a restart'), COLOR_ROW_WARN
@@ -2888,24 +3143,34 @@ class ManagerWindow(BsmWindow):
             has_settings = plugin is not None and class_path.split('.')[0] != MANAGER_ID and plugin.has_settings_ui()
         except Exception:
             pass
-        used = (132.0 if has_settings else 0.0) + (104.0 if about['links'] else 0.0)
-        lines = two_lines(tr(about['about']), self._sub_width - 14.0 - used - 78.0, 0.66)
+        update = eng.update_of(class_path)
+        if update and eng.steps.get(update['path']) not in (None, 'error'):
+            update = None
+        links = about['links']
+        buttons = [('settings', 'settings', self._open_settings)] if has_settings else []
+        if len(links) > 2:
+            buttons.append(('link', '', self._open_links))
+        else:
+            buttons += [('link%d' % i, label, lambda _c, b, u=url: self._open_link(u, b)) for i, (label, url) in enumerate(links)]
+        used = 62.0 * len(buttons) + (112.0 if update else 0.0)
+        lines = two_lines(tr(about['about']), self._sub_width - 22.0 - used - 78.0, 0.66)
         height = 88.0 + 20.0 * max(0, len(lines) - 1)
-        meta = ' \u00b7 '.join(x for x in (about['version'], about['author'], class_path.split('.')[0] + '.py') if x)
+        version = '%s  >  %s' % (update['have'], update['new']) if update else about['version']
+        meta = ' \u00b7 '.join(x for x in (version, about['author'], class_path.split('.')[0] + '.py') if x)
 
         def build(y: float) -> None:
             sub = self._subcontainer
-            x_end = self._sub_width - 14.0
-            for name, label, call, look in (
-                    ('settings', bui.Lstr(resource='mainMenu.settingsText'), self._open_settings, {}),
-                    ('link', about['links'][0][0] if len(about['links']) == 1 else tr('Links'), self._open_links,
-                     {'color': COLOR_BTN_SECOND, 'textcolor': COLOR_BTN_SECOND_TEXT})):
-                if not (has_settings if name == 'settings' else about['links']):
-                    continue
-                width = 124.0 if name == 'settings' else 96.0
+            x_end = self._sub_width - 22.0
+            shown = [(name, 54.0, {'label': '', 'icon': bui.gettexture(ICONS.get(what, LINKS_ICON)), 'iconscale': 1.15,
+                                   **({} if name == 'settings' else {'color': COLOR_BTN_SECOND})}, call)
+                     for name, what, call in buttons]
+            if update:
+                shown.append(('update', 104.0, {'label': tr('Update'), 'text_scale': 0.85, 'color': COLOR_BTN_GO},
+                              lambda _c, _b: self._install([update])))
+            for name, width, look, call in shown:
                 x_end -= width
                 btn = bui.buttonwidget(parent=sub, id=self.wid('%s.%s' % (name, class_path)), position=(x_end, y + height * 0.5 - 25),
-                                       size=(width, 50), autoselect=True, label=label, text_scale=0.85, **look)
+                                       size=(width, 50), autoselect=True, **look)
                 bui.buttonwidget(edit=btn, on_activate_call=lambda c=call, b=btn: c(class_path, b))
                 bui.widget(edit=btn, show_buffer_top=60, show_buffer_bottom=60)
                 x_end -= 8.0
@@ -2965,22 +3230,99 @@ class ManagerWindow(BsmWindow):
 
     def _open_links(self, class_path: str, btn: bui.Widget) -> None:
         links = manager_engine().about[class_path]['links']
-
-        def go(url: str) -> None:
-            ask(tr('Open this link?') + ' ' + ' '.join(url[i:i + 40] for i in range(0, len(url), 40)), lambda: bui.open_url(url), ok_text=tr('Open'), origin=btn)
-        if len(links) == 1:
-            go(links[0][1])
-            return
         labels = [label for label, _url in links]
         popup_menu(btn, [(url, label if labels.count(label) == 1 else '%s: %s' % (label, url.split('/', 3)[-1][:28]))
-                         for label, url in links], go, owner=self._root_widget)
+                         for label, url in links], lambda url: self._open_link(url, btn), owner=self._root_widget)
+
+    def _open_link(self, url: str, btn: bui.Widget) -> None:
+        ask(tr('Open this link?') + ' ' + ' '.join(url[i:i + 40] for i in range(0, len(url), 40)), lambda: bui.open_url(url),
+            ok_text=tr('Open'), origin=btn)
+
+    def _install(self, rows: list) -> None:
+        def finished(good: bool) -> None:
+            bui.getsound('ding' if good else 'error').play()
+            if good:
+                offer_restart(tr('The updates work after a restart.'))
+        manager_engine().install_updates(rows, finished)
 
     def _stock_options(self) -> None:
         from bauiv1lib.settings.pluginsettings import PluginSettingsWindow
         self.open_page(lambda: PluginSettingsWindow(transition='in_right'))
 
 
+class UpdatesWindow(ManagerWindow):
+    """Every plugin that has a newer version, each with its own Update, and Update all at the end."""
+
+    TITLE = 'Updates'
+
+    def _look_for_updates(self) -> None:
+        if not manager_engine().installing():
+            self._check()
+
+    def _check(self) -> None:
+        manager_engine().check_updates()
+        self.refresh()
+
+    def rows(self) -> list:
+        eng = manager_engine()
+        if eng.checking:
+            return [self.row_space(30.0), self.row_info(tr('Checking all plugins...'), color=COLOR_ROW_TEXT, scale=0.9)]
+        again = self.row_button('again', tr('Check again'), self._check, color=COLOR_BTN_SECOND)
+        found = eng.found
+        if found is None:
+            return [self.row_info(tr('No answer. Check your internet connection.'), color=COLOR_ROW_WARN, scale=0.85), again]
+        rows: list = [self._row_update(r) for r in found['updates']]
+        if not rows:
+            rows.append(self.row_info(tr('No new versions.'), color=COLOR_ROW_ON, scale=0.9))
+        rows.append(self.row_space(8.0))
+        for kind, text in (('fine', 'Up to date: %s'), ('unknown', 'No update information: %s'),
+                           ('failed', 'Could not be checked: %s')):
+            if found[kind]:
+                rows.append(self.row_info(tr(text) % ', '.join(found[kind]), scale=0.62,
+                                          color=COLOR_ROW_WARN if kind == 'failed' else COLOR_ROW_DIM))
+        left = [r for r in found['updates'] if eng.steps.get(r['path']) in (None, 'error')]
+        if left:
+            rows.append(self.row_button('all', '%s (%d)' % (tr('Update all'), len(left)), lambda: self._install(left),
+                                        color=COLOR_BTN_GO))
+        elif not eng.installing():
+            rows.append(again)
+        return rows
+
+    def _row_update(self, row: dict):
+        step = manager_engine().steps.get(row['path'])
+        sub = '%s  >  %s' % (row['have'] or '?', row['new'])
+        if row['changed']:
+            sub += ' \u00b7 ' + tr('this file was changed; it is kept as .prev')
+        text, color = STEPS.get(step, ('', None))
+        return self.row_line('up.' + row['id'], row['name'], sub, height=62.0, right=tr(text) if text else '', right_color=color,
+                             buttons=[(tr('Update'), lambda: self._install([row]), 'go')] if step in (None, 'error') else [])
+
+
 STRINGS.update({
+    'Updates': ('Обновления', 'Güncellemeler', 'التحديثات', 'Novedades'),
+    'Update all': ('Обновить все', 'Hepsini güncelle', 'تحديث الكل', 'Actualizar todos'),
+    'Check again': ('Проверить ещё раз', 'Tekrar denetle', 'تحقق مرة أخرى', 'Comprobar otra vez'),
+    'Checking all plugins...': ('Проверяю все плагины...', 'Tüm eklentiler denetleniyor...', 'جارٍ فحص كل الإضافات...',
+                                'Comprobando todos los plugins...'),
+    'No answer. Check your internet connection.': (
+        'Нет ответа. Проверьте интернет.', 'Yanıt yok. İnternet bağlantını denetle.', 'لا يوجد رد. تحقق من اتصال الإنترنت.',
+        'Sin respuesta. Comprueba tu conexión a internet.'),
+    'No new versions.': ('Новых версий нет.', 'Yeni sürüm yok.', 'لا توجد إصدارات جديدة.', 'No hay versiones nuevas.'),
+    'Up to date: %s': ('Последняя версия: %s', 'Güncel: %s', 'محدّثة: %s', 'Al día: %s'),
+    'No update information: %s': ('Нет данных об обновлениях: %s', 'Güncelleme bilgisi yok: %s',
+                                  'لا توجد معلومات تحديث: %s', 'Sin información de actualizaciones: %s'),
+    'Could not be checked: %s': ('Не удалось проверить: %s', 'Denetlenemedi: %s', 'تعذّر الفحص: %s', 'No se pudo comprobar: %s'),
+    'this file was changed; it is kept as .prev': (
+        'файл был изменён, копия останется как .prev', 'bu dosya değiştirilmiş; .prev olarak saklanır',
+        'هذا الملف معدّل؛ تبقى نسخة منه باسم .prev', 'este archivo fue modificado; se guarda como .prev'),
+    'Waiting...': ('Ждёт...', 'Bekliyor...', 'في الانتظار...', 'En espera...'),
+    'Updated, works after a restart': ('Обновлён, заработает после перезапуска', 'Güncellendi, yeniden başlatınca çalışır',
+                                       'تم التحديث، يعمل بعد إعادة التشغيل', 'Actualizado, funciona al reiniciar'),
+    'Updated': ('Обновлён', 'Güncellendi', 'تم التحديث', 'Actualizado'),
+    'Not installed': ('Не установлен', 'Kurulmadı', 'لم يُثبّت', 'No instalado'),
+    'The updates work after a restart.': ('Обновления заработают после перезапуска.',
+                                          'Güncellemeler yeniden başlatınca çalışır.', 'تعمل التحديثات بعد إعادة التشغيل.',
+                                          'Las novedades funcionan al reiniciar.'),
     'BSM Plugins': ('BSM Plugins', 'BSM Plugins', 'BSM Plugins', 'BSM Plugins'),
     'All': ('Все', 'Tümü', 'الكل', 'Todos'),
     'On': ('Включены', 'Açık', 'مفعّلة', 'Activados'),
@@ -3003,7 +3345,6 @@ STRINGS.update({
                                             'Tüm eklentileri görmek için boş bırakın.',
                                             'اتركه فارغًا لرؤية كل الإضافات.',
                                             'Déjalo vacío para ver todos los plugins.'),
-    'Links': ('Ссылки', 'Bağlantılar', 'روابط', 'Enlaces'),
     'Open this link?': ('Открыть эту ссылку?', 'Bu bağlantı açılsın mı?', 'فتح هذا الرابط؟', '¿Abrir este enlace?'),
     'Open': ('Открыть', 'Aç', 'فتح', 'Abrir'),
 })
