@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_resources 1.2.0 
+# bsm-plugin: bsm_resources 1.3.0 
 """BSM Resources: BSM resource packs (stadium, goals, ball, grass) as one list of ticks.
 
 Settings > Advanced > Plugins > BSM Resources > Settings. Every pack is signed by BSM (Ed25519) and each file
@@ -3676,6 +3676,41 @@ class SmoothGame:
 
 
 # ==================================================================================================
+# plugins/resources/quiet.py: BSM Resources: nothing of a BSM room is drawn over the player's menu or chat. Pure Python: no game imports.
+# ==================================================================================================
+QUIET_PORTS = frozenset((43211, 43221, 43227, 43229, 43231, 43241, 43262))
+NOT_YET = frozenset(('216.238.118.183',))       # the rooms in Brazil do not know this line yet
+CLOSE_AFTER = 1.0       # closed that long: the next window may follow at once
+MIN_GAP = 1.5           # between two lines (the game blocks a player who sends 5 chat lines in 5 seconds)
+
+
+class QuietScreen:
+    """step() -> the line to send now, or None."""
+
+    def __init__(self) -> None:
+        self.room: object = None
+        self.told = 0
+        self.sent_at = -100.0
+        self.open_at = -100.0
+
+    def step(self, now: float, room, menu: bool, chat: bool) -> str | None:
+        """room: anything that names this connection to a room that understands us, else None."""
+        if room != self.room:
+            self.room, self.told, self.sent_at, self.open_at = room, 0, -100.0, -100.0
+        if room is None:
+            return None
+        want = 1 if menu else 2 if chat else 0
+        if want:
+            self.open_at = now
+        elif now - self.open_at < CLOSE_AFTER:
+            return None
+        if want == self.told or (want == 2 and self.told == 1 and now - self.sent_at < 5.0) or now - self.sent_at < MIN_GAP:
+            return None
+        self.told, self.sent_at = want, now
+        return '/plugin prefs ui=%d' % want
+
+
+# ==================================================================================================
 # plugins/resources/touch.py: BSM Resources: own touch buttons for football, for volleyball and basketball, and for the City. Pure Python.
 # ==================================================================================================
 TOUCH_KEYS = ('Touch Movement Control Type', 'Touch Action Control Type', 'Touch Controls Scale Movement',
@@ -3985,7 +4020,7 @@ STRINGS.update({
 # plugins/resources/engine.py: BSM Resources: the pack list of this device, applying and restoring (game side).
 # ==================================================================================================
 RESOURCES_ID = 'bsm_resources'
-RESOURCES_VERSION = '1.2.0'
+RESOURCES_VERSION = '1.3.0'
 
 CATALOG_MAX_AGE = 24 * 3600.0       # background refresh of the pack list at most once a day
 
@@ -4007,6 +4042,8 @@ class ResourceEngine:
         self.smooth = SmoothGame(os.path.join(ctx.dir, 'smooth.json'))
         self.touch = TouchLayouts(os.path.join(ctx.dir, 'touch.json'))
         self._touch_timer: Any = None
+        self.quiet = QuietScreen()
+        self._quiet_timer: Any = None
         data_dir = os.path.abspath(babase.app.env.data_directory)
         self.packages: PackageAssets | None = None
         if uses_asset_packages():       # BombSquad 1.8+: the game's files are not touched
@@ -4153,6 +4190,24 @@ class ResourceEngine:
         if self.touch.set_on(value, babase.app.config):
             babase.app.config.apply_and_commit()
         self.touch_start()
+
+    # ---- nothing over the menu and the chat
+    def quiet_start(self) -> None:
+        self._quiet_timer = babase.AppTimer(0.1, self._quiet_look, repeat=True)
+
+    def _quiet_look(self) -> None:
+        info = host_info()
+        room = None
+        if info is not None and str(info.address or '') in bsm_hosts() - NOT_YET and info.port in QUIET_PORTS:
+            room = (info.address, info.port)
+        menu = chat = False
+        if room is not None:
+            menu = bool(bui.app.ui_v1.has_main_window())
+            party = getattr(bui.app.classic, 'party_window', None)
+            chat = party is not None and party() is not None
+        line = self.quiet.step(babase.apptime(), room, menu, chat)
+        if line is not None:
+            bs.chatmessage(line)
 
     def hook_connect(self) -> None:
         """BombSquad 1.8: the names a server sends are looked up as they arrive, so the packs switch before the
@@ -4978,6 +5033,7 @@ class BsmResources(babase.Plugin):
         if not ctx.passive:
             engine.hook_connect()
             engine.touch_start()
+            engine.quiet_start()
             offer_link(ctx)
             offer_family(ctx)
             babase.apptimer(47.0, lambda: check_for_update(ctx))
