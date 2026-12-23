@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_resources 1.3.1 
+# bsm-plugin: bsm_resources 1.3.2 
 """BSM Resources: BSM resource packs (stadium, goals, ball, grass) as one list of ticks.
 
 Settings > Advanced > Plugins > BSM Resources > Settings. Every pack is signed by BSM (Ed25519) and each file
@@ -3684,7 +3684,9 @@ class SmoothGame:
 # ==================================================================================================
 # plugins/resources/quiet.py: BSM Resources: nothing of a BSM room is drawn over the player's menu or chat. Pure Python: no game imports.
 # ==================================================================================================
-QUIET_PORTS = frozenset((43211, 43221, 43227, 43229, 43231, 43241, 43262))
+# every room of ours on the main host that takes the line out of the chat, and the other ports that lead to them
+QUIET_PORTS = frozenset((43211, 43221, 43223, 43224, 43225, 43226, 43227, 43228, 43229, 43231, 43241, 43262, 43270,
+                         43275, 43276, 43290, 43302, 43303, 7777, 27015, 27017))
 NOT_YET = frozenset(('216.238.118.183',))       # the rooms in Brazil do not know this line yet
 STEADY = 0.6            # a window that still slides after that long is told where it is now
 MOVED = 40              # units: less than that is the same place
@@ -4047,7 +4049,7 @@ STRINGS.update({
 # plugins/resources/engine.py: BSM Resources: the pack list of this device, applying and restoring (game side).
 # ==================================================================================================
 RESOURCES_ID = 'bsm_resources'
-RESOURCES_VERSION = '1.3.1'
+RESOURCES_VERSION = '1.3.2'
 
 CATALOG_MAX_AGE = 24 * 3600.0       # background refresh of the pack list at most once a day
 
