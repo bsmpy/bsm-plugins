@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_plugins 1.3.0 
+# bsm-plugin: bsm_plugins 1.3.1 
 """BSM Plugins: a larger and clearer plugin list in the place of the game's own one. A tick, the settings and the
 links (Discord, GitHub, ...) of every plugin, search, what works only after a restart, and the updates
 of all plugins in one window.
@@ -2870,7 +2870,7 @@ def install(row: dict, site_get: Callable, raw_get: Callable) -> str:
 # plugins/manager/engine.py: BSM Plugins engine: puts our plugin list in the place of the game's own one, and reads what each plugin is.
 # ==================================================================================================
 MANAGER_ID = 'bsm_plugins'
-MANAGER_VERSION = '1.3.0'
+MANAGER_VERSION = '1.3.1'
 
 
 class ManagerEngine:
@@ -3024,8 +3024,7 @@ class ManagerEngine:
 # ==================================================================================================
 _ENGINE: list = [None]          # the one ManagerEngine of this game run (set by the plugin class)
 COLOR_FAILED = (0.9, 0.35, 0.35)
-ICONS = {'settings': 'settingsIcon', 'GitHub': 'githubLogo', 'Discord': 'discordLogo', 'YouTube': 'startButton'}      # of the game itself
-LINKS_ICON = 'logIcon'
+LINK = '\U0001F517'         # one sign for every plugin, whatever its links are
 STEPS = {'wait': ('Waiting...', COLOR_ROW_DIM), 'busy': ('Downloading...', COLOR_ROW_TEXT),
          'ok': ('Updated', COLOR_ROW_ON), 'error': ('Not installed', COLOR_FAILED)}
 SEARCH_FROM = 8                 # with fewer plugins a search is only in the way
@@ -3147,11 +3146,9 @@ class ManagerWindow(BsmWindow):
         if update and eng.steps.get(update['path']) not in (None, 'error'):
             update = None
         links = about['links']
-        buttons = [('settings', 'settings', self._open_settings)] if has_settings else []
-        if len(links) > 2:
-            buttons.append(('link', '', self._open_links))
-        else:
-            buttons += [('link%d' % i, label, lambda _c, b, u=url: self._open_link(u, b)) for i, (label, url) in enumerate(links)]
+        buttons = [('settings', self._open_settings)] if has_settings else []
+        if links:
+            buttons.append(('link', self._open_links))
         used = 62.0 * len(buttons) + (112.0 if update else 0.0)
         lines = two_lines(tr(about['about']), self._sub_width - 22.0 - used - 78.0, 0.66)
         height = 88.0 + 20.0 * max(0, len(lines) - 1)
@@ -3161,9 +3158,8 @@ class ManagerWindow(BsmWindow):
         def build(y: float) -> None:
             sub = self._subcontainer
             x_end = self._sub_width - 22.0
-            shown = [(name, 54.0, {'label': '', 'icon': bui.gettexture(ICONS.get(what, LINKS_ICON)), 'iconscale': 1.15,
-                                   **({} if name == 'settings' else {'color': COLOR_BTN_SECOND})}, call)
-                     for name, what, call in buttons]
+            shown = [(name, 54.0, {'label': '', 'icon': bui.gettexture('settingsIcon'), 'iconscale': 1.15} if name == 'settings'
+                      else {'label': LINK, 'text_scale': 1.2, 'color': COLOR_BTN_SECOND}, call) for name, call in buttons]
             if update:
                 shown.append(('update', 104.0, {'label': tr('Update'), 'text_scale': 0.85, 'color': COLOR_BTN_GO},
                               lambda _c, _b: self._install([update])))
@@ -3230,6 +3226,9 @@ class ManagerWindow(BsmWindow):
 
     def _open_links(self, class_path: str, btn: bui.Widget) -> None:
         links = manager_engine().about[class_path]['links']
+        if len(links) == 1:
+            self._open_link(links[0][1], btn)
+            return
         labels = [label for label, _url in links]
         popup_menu(btn, [(url, label if labels.count(label) == 1 else '%s: %s' % (label, url.split('/', 3)[-1][:28]))
                          for label, url in links], lambda url: self._open_link(url, btn), owner=self._root_widget)

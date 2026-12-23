@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_resources 1.3.0 
+# bsm-plugin: bsm_resources 1.3.1 
 """BSM Resources: BSM resource packs (stadium, goals, ball, grass) as one list of ticks.
 
 Settings > Advanced > Plugins > BSM Resources > Settings. Every pack is signed by BSM (Ed25519) and each file
@@ -37,7 +37,7 @@ from bauiv1lib.confirm import ConfirmWindow
 # ==================================================================================================
 # common/meta.py: Constants shared by all BSM plugins. Pure Python: no game imports.
 # ==================================================================================================
-# The BSM site. Every network call of every BSM plugin goes to this origin only.
+# The BSM site. Every network call goes to this origin only (BSM Plugins also reads the community catalog on GitHub).
 SITE = 'https://bs.bsm.best'
 
 # Site's Ed25519 public key (32 bytes, hex): the same key the old "BSM Mod" trusted.
@@ -945,6 +945,11 @@ def install_release(data: bytes, release: dict, path: str) -> str:
     marker = ('# bsm-plugin: %s ' % release.get('id')).encode('ascii', 'replace')
     if marker not in data[:2000]:
         return 'another plugin'
+    return write_plugin(data, path)
+
+
+def write_plugin(data: bytes, path: str) -> str:
+    """Put a checked download in the place of a plugin file (the old one is kept as <path>.prev). 'ok' or the reason."""
     try:
         compile(data, os.path.basename(path), 'exec')      # syntax check only; nothing is executed
     except (SyntaxError, ValueError):
@@ -1832,8 +1837,9 @@ class BsmWindow(bui.MainWindow):
                 on_activate_call=self.main_window_back)
             bui.containerwidget(edit=self._root_widget, cancel_button=self._back_button)
 
+        self._title_text_x, self._title_text_y = self._width * 0.5, yoffs - (42 if small else 30)
         self._title_text = bui.textwidget(
-            parent=self._root_widget, position=(self._width * 0.5, yoffs - (42 if small else 30)),
+            parent=self._root_widget, position=(self._title_text_x, self._title_text_y),
             size=(0, 0), text=tr(self.TITLE), color=bui.app.ui_v1.title_color, maxwidth=340,
             h_align='center', v_align='center')
 
@@ -3680,34 +3686,55 @@ class SmoothGame:
 # ==================================================================================================
 QUIET_PORTS = frozenset((43211, 43221, 43227, 43229, 43231, 43241, 43262))
 NOT_YET = frozenset(('216.238.118.183',))       # the rooms in Brazil do not know this line yet
-CLOSE_AFTER = 1.0       # closed that long: the next window may follow at once
-MIN_GAP = 1.5           # between two lines (the game blocks a player who sends 5 chat lines in 5 seconds)
+STEADY = 0.6            # a window that still slides after that long is told where it is now
+MOVED = 40              # units: less than that is the same place
+SPAN = 5.0              # the game blocks a player who sends 5 chat lines in 5 seconds: 3 are ours at most, the last one to close
+
+
+def same_place(a: tuple, b: tuple) -> bool:
+    return len(a) == len(b) and all(abs(x - y) < MOVED for p, q in zip(a, b) for x, y in zip(p, q))
 
 
 class QuietScreen:
-    """step() -> the line to send now, or None."""
+    """step() -> the line to send now, or None. It says which window is open (1 menu, 2 only the chat, 0 none) and where."""
 
     def __init__(self) -> None:
         self.room: object = None
-        self.told = 0
-        self.sent_at = -100.0
-        self.open_at = -100.0
+        self.reset()
 
-    def step(self, now: float, room, menu: bool, chat: bool) -> str | None:
-        """room: anything that names this connection to a room that understands us, else None."""
+    def reset(self) -> None:
+        self.told: tuple = (0, ())
+        self.sent: list = []
+        self.seen: tuple = ()
+        self.since: float | None = None
+
+    def step(self, now: float, room, mode: int, windows: tuple = (), size: tuple = (1280, 720)) -> str | None:
+        """room: anything that names this connection to a room that understands us, else None.
+        windows: (x0, y0, x1, y1) of each, from the middle of the screen, y up; size: of the screen, in the same units."""
         if room != self.room:
-            self.room, self.told, self.sent_at, self.open_at = room, 0, -100.0, -100.0
+            self.room = room
+            self.reset()
         if room is None:
             return None
-        want = 1 if menu else 2 if chat else 0
-        if want:
-            self.open_at = now
-        elif now - self.open_at < CLOSE_AFTER:
+        windows = tuple(tuple(int(round(x)) for x in p) for p in windows)
+        moving = windows != self.seen
+        self.seen = windows
+        if mode == self.told[0] and same_place(windows, self.told[1]):
+            self.since = None
             return None
-        if want == self.told or (want == 2 and self.told == 1 and now - self.sent_at < 5.0) or now - self.sent_at < MIN_GAP:
+        self.sent = [t for t in self.sent if now - t < SPAN]
+        if mode:
+            if self.since is None:
+                self.since = now
+            if (moving and now - self.since < STEADY) or len(self.sent) > 1:
+                return None
+        elif len(self.sent) > 2:
             return None
-        self.told, self.sent_at = want, now
-        return '/plugin prefs ui=%d' % want
+        self.told, self.since = (mode, windows), None
+        self.sent.append(now)
+        if not mode or not windows:
+            return '/plugin prefs ui=%d' % mode
+        return '/plugin prefs ui=%d:%s:%dx%d' % (mode, ';'.join(','.join(map(str, p)) for p in windows[:3]), *size)
 
 
 # ==================================================================================================
@@ -4020,7 +4047,7 @@ STRINGS.update({
 # plugins/resources/engine.py: BSM Resources: the pack list of this device, applying and restoring (game side).
 # ==================================================================================================
 RESOURCES_ID = 'bsm_resources'
-RESOURCES_VERSION = '1.3.0'
+RESOURCES_VERSION = '1.3.1'
 
 CATALOG_MAX_AGE = 24 * 3600.0       # background refresh of the pack list at most once a day
 
@@ -4032,6 +4059,35 @@ def pack_title(row: PackRow) -> str:
 
 def pack_description(row: PackRow) -> str:
     return localized(row.desc) if isinstance(row.desc, dict) else tr(str(row.desc or ''))
+
+
+def window_rect(window: Any, size: tuple, chat: bool = False) -> tuple | None:
+    """Where one of the game's windows is on the screen: (x0, y0, x1, y1) from its middle, y up. None: no window."""
+    if window is None:
+        return None
+    whole = (-size[0] / 2, -size[1] / 2, size[0] / 2, size[1] / 2)
+    try:
+        root = window.get_root_widget()
+        if not root:
+            return None
+        small, medium = (bui.app.ui_v1.uiscale is x for x in (bui.UIScale.SMALL, bui.UIScale.MEDIUM))
+        x, y = root.get_screen_space_center()
+        if chat:
+            scale, top = 1.6 if small else 1.2 if medium else 0.88, 30.0
+        elif type(window).__name__ == 'InGameMenuWindow':
+            scale, top = 2.15 if small else 1.6 if medium else 1.0, 0.0
+        elif small:
+            return whole                # there the game's windows are as large as the screen
+        else:
+            # Their size is not told by the game: as far as the things inside them reach.
+            at = [w.get_screen_space_center() for w in root.get_children()]
+            xs, ys = [p[0] for p in at] + [x], [p[1] for p in at] + [y]
+            return (max(whole[0], min(xs) - 70), max(whole[1], min(ys) - 60), min(whole[2], max(xs) + 70),
+                    min(whole[3], max(ys) + 60))
+        w, h = window._width * scale / 2, window._height * scale / 2
+        return x - w, y - h, x + w, y + h + top * scale
+    except Exception:
+        return whole
 
 
 class ResourceEngine:
@@ -4200,12 +4256,15 @@ class ResourceEngine:
         room = None
         if info is not None and str(info.address or '') in bsm_hosts() - NOT_YET and info.port in QUIET_PORTS:
             room = (info.address, info.port)
-        menu = chat = False
+        mode, windows, size = 0, [], (1280.0, 720.0)
         if room is not None:
-            menu = bool(bui.app.ui_v1.has_main_window())
+            size = getattr(babase, 'get_virtual_screen_size', lambda: size)()
+            menu = bui.app.ui_v1.get_main_window() if bui.app.ui_v1.has_main_window() else None
             party = getattr(bui.app.classic, 'party_window', None)
-            chat = party is not None and party() is not None
-        line = self.quiet.step(babase.apptime(), room, menu, chat)
+            chat = party() if party is not None else None
+            mode = 1 if bui.app.ui_v1.has_main_window() else 2 if chat is not None else 0
+            windows = [r for r in (window_rect(menu, size), window_rect(chat, size, True)) if r]
+        line = self.quiet.step(babase.apptime(), room, mode, tuple(windows), size)
         if line is not None:
             bs.chatmessage(line)
 
