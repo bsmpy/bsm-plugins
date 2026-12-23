@@ -15,6 +15,12 @@
         }
       ],
       "versions": {
+        "1.3.1": {
+          "api_version": 9,
+          "commit_sha": "9216460",
+          "released_on": "23-12-2026",
+          "md5sum": "acc9d2bd7f17928b80ec8ff28bc6c1f8"
+        },
         "1.3.0": {
           "api_version": 9,
           "commit_sha": "9b264aa",
@@ -41,6 +47,12 @@
         }
       ],
       "versions": {
+        "1.3.1": {
+          "api_version": 9,
+          "commit_sha": "9216460",
+          "released_on": "23-12-2026",
+          "md5sum": "8b1a0e84a133f7f2911058671a9923c1"
+        },
         "1.3.0": {
           "api_version": 9,
           "commit_sha": "cff257d",
