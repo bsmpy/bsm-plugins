@@ -1,5 +1,5 @@
 # ba_meta require api 9
-# bsm-plugin: bsm_chat 1.2.0 
+# bsm-plugin: bsm_chat 1.3.0 
 """BSM Chat: the game's own chat window with the time of each line, reply, copy, translate on tap, quick phrases,
 Up / Down for your last lines, private messages and bs.bsm.best messages and notifications.
 
@@ -25,6 +25,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import weakref
 from typing import Any, Callable
 
 import _babase
@@ -37,7 +38,7 @@ from bauiv1lib.confirm import ConfirmWindow
 # ==================================================================================================
 # common/meta.py: Constants shared by all BSM plugins. Pure Python: no game imports.
 # ==================================================================================================
-# The BSM site. Every network call of every BSM plugin goes to this origin only.
+# The BSM site. Every network call goes to this origin only (BSM Plugins also reads the community catalog on GitHub).
 SITE = 'https://bs.bsm.best'
 
 # Site's Ed25519 public key (32 bytes, hex): the same key the old "BSM Mod" trusted.
@@ -945,6 +946,11 @@ def install_release(data: bytes, release: dict, path: str) -> str:
     marker = ('# bsm-plugin: %s ' % release.get('id')).encode('ascii', 'replace')
     if marker not in data[:2000]:
         return 'another plugin'
+    return write_plugin(data, path)
+
+
+def write_plugin(data: bytes, path: str) -> str:
+    """Put a checked download in the place of a plugin file (the old one is kept as <path>.prev). 'ok' or the reason."""
     try:
         compile(data, os.path.basename(path), 'exec')      # syntax check only; nothing is executed
     except (SyntaxError, ValueError):
@@ -1832,8 +1838,9 @@ class BsmWindow(bui.MainWindow):
                 on_activate_call=self.main_window_back)
             bui.containerwidget(edit=self._root_widget, cancel_button=self._back_button)
 
+        self._title_text_x, self._title_text_y = self._width * 0.5, yoffs - (42 if small else 30)
         self._title_text = bui.textwidget(
-            parent=self._root_widget, position=(self._width * 0.5, yoffs - (42 if small else 30)),
+            parent=self._root_widget, position=(self._title_text_x, self._title_text_y),
             size=(0, 0), text=tr(self.TITLE), color=bui.app.ui_v1.title_color, maxwidth=340,
             h_align='center', v_align='center')
 
@@ -3547,6 +3554,93 @@ def row_bubble(text: str, when: str, out: bool, width: float, call: Any, made: A
 
 
 # ==================================================================================================
+# plugins/chat/servers.py: The server list of the chat: saved servers (Gather > Manual > Favorites) and how many play there. Logic only, and
+# ==================================================================================================
+def server_rows(saved: Any, here: tuple | None) -> list:
+    """[(key 'host:port', name, host, port, saved, here)]; the server we are on first. here: (host, port, name)."""
+    rows, seen = [], set()
+    for r in saved.values() if isinstance(saved, dict) else []:
+        try:
+            host, port = str(r['addr']).strip(), int(r['port'])
+        except (KeyError, TypeError, ValueError):
+            continue
+        key = '%s:%d' % (host, port)
+        if host and key not in seen:
+            seen.add(key)
+            rows.append((key, str(r.get('name') or host), host, port, True, False))
+    if here is not None:
+        key = '%s:%d' % (here[0], here[1])
+        was = next((r for r in rows if r[0] == key), None)
+        if was is not None:
+            rows.remove(was)
+        rows.insert(0, (key, here[2] or (was[1] if was else key), here[0], here[1], was is not None, True))
+    return rows
+
+
+def room_counts(res: Any) -> dict:
+    """/api/plugin/servers/ -> {'host:port': (players, limit | None)}. 'slots' is pitch places, not the limit."""
+    out = {}
+    for s in (res.get('servers') if isinstance(res, dict) else None) or []:
+        try:
+            if str(s.get('status') or 'online') == 'online':
+                limit = s.get('max')
+                out[str(s['address'])] = (int(s['online']), int(limit) if limit else None)
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def public_counts(res: Any) -> dict:
+    """The game's public party list -> {'host:port': (players, limit)}."""
+    out = {}
+    for p in (res.get('l') if isinstance(res, dict) else None) or []:
+        try:
+            out['%s:%d' % (p['a'], int(p['p']))] = (int(p['s']), int(p['sm']))
+        except (KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def merge_counts(into: dict, new: dict, first: bool) -> None:
+    """first: our site (fresher player number) wins; the public list only fills what is missing."""
+    for key, (players, limit) in new.items():
+        was = into.get(key)
+        if first:
+            into[key] = (players, limit if limit is not None else was[1] if was else None)
+        elif was is None:
+            into[key] = (players, limit)
+        elif was[1] is None:
+            into[key] = (min(was[0], limit), limit)
+
+
+def fit(text: str, most: float, measure: Callable[[str], float]) -> str:
+    """The name cut with an ellipsis so that it is at most `most` wide."""
+    text = ' '.join(text.split())
+    if measure(text) <= most:
+        return text
+    while len(text) > 1 and measure(text + '\u2026') > most:
+        text = text[:-1]
+    return text.rstrip() + '\u2026'
+
+
+def ask_public(done: Callable[[Any], Any]) -> None:
+    """The same question the Public tab of Gather asks. done(None) when signed out (the game then never answers) or
+    when this game build cannot."""
+    try:
+        import babase
+        import bascenev1 as bs
+        plus = babase.app.plus
+        if plus.get_v1_account_state() != 'signed_in':
+            done(None)
+            return
+        plus.add_v1_account_transaction({'type': 'PUBLIC_PARTY_QUERY', 'proto': bs.protocol_version(),
+                                         'lang': babase.app.lang.language}, callback=done)
+        plus.run_v1_account_transactions()
+    except Exception:
+        done(None)
+
+
+# ==================================================================================================
 # plugins/chat/window.py: BSM Chat: the chat window. Four tabs (this room, private messages in the room, bs.bsm.best messages, friends),
 # ==================================================================================================
 WARN_COLOR = (1.0, 0.75, 0.4)
@@ -3813,7 +3907,7 @@ def make_window_class(base: type, engine: Any) -> type:
             self._names = []
             picked, self._picked = self._picked, None
             {'room': self._draw_room, 'pm': self._draw_pm, 'site': self._draw_site,
-             'friends': self._draw_friends}[key]()
+             'friends': self._draw_friends, 'servers': self._draw_servers}[key]()
             if picked is not None:          # the list was only drawn again: the same line stays picked
                 self._picked = next((e for e in reversed(self._entries) if e['body'] == picked['body']), None)
                 self._paint_picked(True)
@@ -4150,7 +4244,7 @@ def make_window_class(base: type, engine: Any) -> type:
             if self._tab == 'room' or (self._tab == 'pm' and self._get_roster() != self._roster):
                 if muted != self._muted or self._get_roster() != self._roster:
                     self._redraw()
-            elif engine.revision != self._seen_rev and not (self._tab == 'site' and self._peer is not None):
+            elif engine.revision != self._seen_rev and self._tab != 'servers' and not (self._tab == 'site' and self._peer is not None):
                 self._redraw()
             self._muted = muted
             self._seen_rev = engine.revision
@@ -4309,13 +4403,16 @@ def make_window_class(base: type, engine: Any) -> type:
             if self._peer[0] == 'pm':
                 return engine.send(text, self._peer[1])
 
+            me = weakref.ref(self)      # the answer must not keep a closed window
+
             def sent(res: Any) -> None:
-                if not self._root_widget:
+                w = me()
+                if w is None or not w._root_widget:
                     return
                 if isinstance(res, dict) and res.get('ok') is not False:
-                    self._load_site()
-                elif not self._field():
-                    self._set_field(text)       # not sent: give the text back
+                    w._load_site()
+                elif not w._field():
+                    w._set_field(text)       # not sent: give the text back
             engine.send_site(self._peer[1], text, sent)
             return True
 
@@ -4432,6 +4529,94 @@ def make_window_class(base: type, engine: Any) -> type:
             self._popup(self._tools[4], list(OUT_LANGS), pick, current=engine.prefs.get('out_lang'), width=180)
 
         def _server_pressed(self) -> None:
+            """The servers saved in Gather > Manual with their players; this server on top, with its actions."""
+            if self._tab == 'servers':
+                self._tab_pressed('room')
+                return
+            self._peer = None
+            self._set_reply(None)
+            self._srv_counts: dict = {}
+            self._srv_waiting = {'rooms', 'public'}
+            gen = self._srv_gen = getattr(self, '_srv_gen', 0) + 1     # late answers of an older opening are ignored
+            self._show_tab('servers')
+            me = weakref.ref(self)      # a waiting answer must not keep the closed window: the party button would do nothing
+
+            def rooms(res: Any) -> None:
+                w = me()
+                if w is not None:
+                    w._got_rooms(gen, res)
+
+            def public(res: Any) -> None:
+                w = me()
+                if w is not None:
+                    w._got_public(gen, res)
+            engine.ctx.site_json(SERVERS_API_PATH, rooms)
+            ask_public(public)
+            bui.apptimer(5.0, lambda: public(None))       # the game may never answer
+
+        def _draw_servers(self) -> None:
+            info = host_info()
+            here = (str(info.address), int(info.port), str(info.name)) if info is not None and info.address else None
+            rows = server_rows(bui.app.config.get('Saved Servers'), here)
+            self._srv_texts: dict = {}
+            width = self._scroll_width_now()
+            made = [self._server_row(*r) for r in rows]
+            if not any(r[4] for r in rows):
+                made.append(row_note(tr('No saved servers yet. Add one in Gather > Manual > Favorites.'), width))
+            self._cards(made)
+
+        def _server_row(self, key: str, name: str, host: str, port: int, saved: bool, here: bool) -> tuple:
+            def build(c: Any, w: float, y: float) -> None:
+                btn = bui.buttonwidget(parent=c, position=(-14, y + 2), size=(w + 28, 46), label='',
+                                       button_type='square', color=CARD_LIVE if here else CARD, autoselect=True)
+                bui.buttonwidget(edit=btn, on_activate_call=lambda: self._server_tap(host, port, here, btn))
+                room = w - 130                                  # the number keeps its own place, the name is cut
+                shown = fit(name, room / 0.74, text_width)
+                bui.textwidget(parent=c, position=(16, y + (33 if here else 25)), size=(0, 0), text=shown, scale=0.74,
+                               h_align='left', v_align='center', maxwidth=room, flatness=1.0, shadow=0.4,
+                               draw_controller=btn)
+                if here:
+                    bui.textwidget(parent=c, position=(16, y + 14), size=(0, 0), h_align='left', v_align='center',
+                                   text=tr('You are here. Tap for address, ping, reconnect.'), scale=0.5,
+                                   color=CARD_DOT, maxwidth=room, flatness=1.0, draw_controller=btn)
+                self._srv_texts[key] = bui.textwidget(
+                    parent=c, position=(w - 20, y + 25), size=(0, 0), text=self._count_of(key), scale=0.8,
+                    h_align='right', v_align='center', maxwidth=90, flatness=1.0, draw_controller=btn)
+            return 50.0, build
+
+        def _count_of(self, key: str) -> str:
+            got = self._srv_counts.get(key)
+            if got is not None:
+                if got[1] is not None:
+                    return '%d/%d' % got
+                return str(got[0])                       # the limit is unknown (Brazil): players only
+            return '\u2026' if self._srv_waiting else '\u2013'
+
+        def _fill_counts(self) -> None:
+            for key, widget in getattr(self, '_srv_texts', {}).items():
+                if widget:
+                    bui.textwidget(edit=widget, text=self._count_of(key))
+
+        def _got_rooms(self, gen: int, res: Any) -> None:
+            if self._root_widget and self._tab == 'servers' and gen == self._srv_gen:
+                self._srv_waiting.discard('rooms')
+                merge_counts(self._srv_counts, room_counts(res), first=True)
+                self._fill_counts()
+
+        def _got_public(self, gen: int, res: Any) -> None:
+            if self._root_widget and self._tab == 'servers' and gen == self._srv_gen:
+                self._srv_waiting.discard('public')
+                merge_counts(self._srv_counts, public_counts(res), first=False)
+                self._fill_counts()
+
+        def _server_tap(self, host: str, port: int, here: bool, origin: Any) -> None:
+            if here:
+                self._server_actions(origin)
+                return
+            self.close()
+            join_server(host, port)
+
+        def _server_actions(self, origin: Any) -> None:
             info = host_info()
             if info is None or not info.address:
                 say(tr('You are not on a server.'))
@@ -4453,10 +4638,11 @@ def make_window_class(base: type, engine: Any) -> type:
                         engine.send('ping: %d ms' % engine.ping_ms)
                 elif c == 'fav':
                     self._add_to_favorites(name=info.name, address=info.address, port_num=info.port)
+                    self._redraw()
                 else:
                     self.close()
                     join_server(str(info.address), int(info.port))
-            self._popup(self._tools[5], items, pick, width=300)
+            self._popup(origin, items, pick, width=300)
 
         # ---------------------------------------------------------- the '...' menu
         def _menu_pressed(self) -> None:
@@ -4576,6 +4762,12 @@ STRINGS.update({
     'Copy %s': ('Скопировать %s', 'Kopyala: %s', 'نسخ %s', 'Copiar %s'),
     'Send the address to the chat': ('Отправить адрес в чат', 'Adresi sohbete gönder',
                                      'إرسال العنوان إلى الدردشة', 'Enviar la dirección al chat'),
+    'You are here. Tap for address, ping, reconnect.': (
+        'Вы здесь. Нажмите: адрес, пинг, переподключение.', 'Buradasınız. Adres, ping, yeniden bağlanma için dokunun.',
+        'أنت هنا. اضغط للعنوان والبنغ وإعادة الاتصال.', 'Estás aquí. Toca: dirección, ping, reconectar.'),
+    'No saved servers yet. Add one in Gather > Manual > Favorites.': (
+        'Сохранённых серверов нет. Добавьте: Играть вместе > Вручную > Избранное.', 'Kayıtlı sunucu yok. Topla > Elle > Favoriler bölümünden ekleyin.',
+        'لا خوادم محفوظة. أضف واحداً من: تجمع > يدوي > المفضلة.', 'No hay servidores guardados. Añade uno en Reunirse > Manual > Favoritos.'),
     'Send my ping to the chat': ('Отправить мой пинг в чат', 'Pingimi sohbete gönder',
                                  'إرسال البنغ إلى الدردشة', 'Enviar mi ping al chat'),
     'The ping is not known yet.': ('Пинг пока не измерен.', 'Ping henüz bilinmiyor.', 'البنغ غير معروف بعد.',
@@ -4589,7 +4781,7 @@ STRINGS.update({
 # plugins/chat/engine.py: BSM Chat engine: watches the chat, keeps times / log / people, private messages, site messages and
 # ==================================================================================================
 CHAT_ID = 'bsm_chat'
-CHAT_VERSION = '1.2.0'
+CHAT_VERSION = '1.3.0'
 MESSAGES_API_PATH = '/api/plugin/messages/'        # live: GET threads; ?with=<id>; POST {with, text}
 FRIENDS_API_PATH = '/api/plugin/friends-live/?all=1'     # live: friends and where they play
 NOTIF_API_PATH = '/api/plugin/notifications/'      # live: GET list; POST {ids} = mark read
